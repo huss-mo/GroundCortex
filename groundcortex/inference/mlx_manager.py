@@ -236,6 +236,39 @@ class MLXInferenceManager:
             for m, scale in saved:
                 m.scale = scale
 
+    def answer_nll(self, question: str, answer: str) -> float:
+        """Mean per-token negative log-likelihood (nats) of answer given question.
+
+        Scores the served model (current LoRA weights, or base when no adapter is
+        active / scales are zeroed) with one forward pass. The question is wrapped
+        in the chat template exactly as for generation (thinking off); only the
+        answer tokens are scored. Dropout is disabled for the pass and the
+        module's previous training flag is restored. Nothing is trained.
+        """
+        import mlx.core as mx
+        import mlx.nn as nn
+
+        if self._model is None:
+            raise RuntimeError("Call load_base() before answer_nll().")
+        prompt = self._build_prompt([{"role": "user", "content": question}], None, False)
+        prompt_ids = list(self._tokenizer.encode(prompt, add_special_tokens=False))
+        answer_ids = list(self._tokenizer.encode(answer, add_special_tokens=False))
+        if not answer_ids:
+            raise ValueError("Empty answer: nothing to score.")
+        model = self._model
+        was_training = bool(getattr(model, "training", False))
+        model.eval()
+        try:
+            logits = model(mx.array([prompt_ids + answer_ids]))
+            # logits at position t predict token t+1: score the answer span only
+            span = logits[:, len(prompt_ids) - 1 : -1, :].astype(mx.float32)
+            loss = nn.losses.cross_entropy(span, mx.array([answer_ids]), reduction="mean")
+            mx.eval(loss)
+            return float(loss.item())
+        finally:
+            if was_training:
+                model.train()
+
     def offload(self) -> None:
         """Release model weights from memory before a training run."""
         import mlx.core as mx

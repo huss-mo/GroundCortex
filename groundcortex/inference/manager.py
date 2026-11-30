@@ -302,6 +302,37 @@ class InferenceManager:
         with self._model.disable_adapter():
             return self._run_generate(self._base_model, messages, max_new_tokens)
 
+    def answer_nll(self, question: str, answer: str) -> float:
+        """Mean per-token negative log-likelihood (nats) of answer given question.
+
+        Scores the served model - the active LoRA adapter, or the base model when
+        none is active - with a single forward pass under no_grad. The question
+        is wrapped in the chat template exactly as for generation (thinking off);
+        only the answer tokens are scored. Nothing is trained or modified.
+        """
+        model = self._model if self._model is not None else self._base_model
+        if model is None:
+            raise RuntimeError("Call load_base() before answer_nll().")
+        tokenizer = self._tokenizer
+        template_kwargs = get_apply_chat_template_kwargs(self._config.model_name)
+        if "enable_thinking" in template_kwargs:
+            template_kwargs["enable_thinking"] = False
+        prompt = tokenizer.apply_chat_template(
+            normalize_messages_for_template([{"role": "user", "content": question}]),
+            tokenize=False, add_generation_prompt=True,
+            **template_kwargs,
+        )
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        answer_ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
+        if not answer_ids:
+            raise ValueError("Empty answer: nothing to score.")
+        input_ids = torch.tensor([prompt_ids + answer_ids], device=self._device)
+        labels = input_ids.clone()
+        labels[0, : len(prompt_ids)] = -100
+        with torch.no_grad():
+            out = model(input_ids=input_ids, labels=labels)
+        return float(out.loss.detach().float().cpu())
+
     def offload(self) -> None:
         """Release model weights from device memory before a training run.
 
