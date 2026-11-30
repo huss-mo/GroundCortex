@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import random
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -49,6 +49,9 @@ class EvaluationResult:
     sanity_pct: float       # normalised 1-5 judge score (÷5) vs base model
     probe_count: int        # number of validation probes evaluated
     sanity_count: int       # number of sanity check questions evaluated
+    # One entry per recall probe: {experience_id, probe_variant, passed, score}.
+    # score is the content-word coverage of the expected answer (0.0-1.0).
+    probes: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -60,6 +63,18 @@ class EvaluationResult:
 
 def _content_words(text: str) -> list[str]:
     return [w for w in text.lower().split() if len(w) >= 3 and w not in _STOPWORDS]
+
+
+def _coverage_score(expected: str, response: str) -> float:
+    """Graded recall score: 1.0 on a verbatim match, else the fraction of the
+    expected answer's content words present in the response."""
+    resp_lower = response.lower()
+    if expected.lower() in resp_lower:
+        return 1.0
+    words = _content_words(expected)
+    if not words:
+        return 0.0
+    return sum(1 for w in words if w in resp_lower) / len(words)
 
 
 def _judge_answer(
@@ -167,6 +182,7 @@ def evaluate_adapter(
     # ------------------------------------------------------------------
     # 1. Recall check
     # ------------------------------------------------------------------
+    probes: list[dict] = []
     val_examples = db.get_validation_examples(experience_ids)
     if not val_examples:
         logger.warning("No validation examples found for %d experiences - skipping recall check.", len(experience_ids))
@@ -191,8 +207,15 @@ def evaluate_adapter(
             except Exception as exc:
                 logger.debug("Generate failed during recall probe: %s", exc)
                 response = ""
-            if _judge_answer(question, expected, response, generate_base):
+            ok = _judge_answer(question, expected, response, generate_base)
+            if ok:
                 passed_recall += 1
+            probes.append({
+                "experience_id": ex.experience_id,
+                "probe_variant": ex.variant,
+                "passed": ok,
+                "score": _coverage_score(expected, response),
+            })
 
         probe_count = len(sample)
         recall_pct = passed_recall / probe_count
@@ -256,4 +279,5 @@ def evaluate_adapter(
         sanity_pct=sanity_pct,
         probe_count=probe_count,
         sanity_count=sanity_count,
+        probes=probes,
     )

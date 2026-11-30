@@ -24,6 +24,10 @@ class Experience(BaseModel):
     status: Literal["pending", "trained", "superseded"] = "pending"
     run_id: str | None = None                     # FK → TrainingRun.id
     created_at: str = Field(default_factory=_now)
+    # Stable text identity: groundcortex.identity.chunk_uid of the experience BODY
+    # (the split chunk without the prepended heading chain). Same text => same uid
+    # across ingestion snapshots, line endings and Unicode forms.
+    chunk_uid: str | None = None
 
 
 class TrainingExample(BaseModel):
@@ -59,6 +63,9 @@ class Sweep(BaseModel):
     total: int = 0
     created_at: str = Field(default_factory=_now)
     completed_at: str | None = None
+    # Explicit training scope chosen by a scope strategy (experience ids), or
+    # None for the default scope (all pending + trained experiences).
+    scope_ids: list[str] | None = None
 
 
 class SweepRun(BaseModel):

@@ -1,11 +1,37 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from groundcortex.identity import chunk_uid
 from groundcortex.pipeline.models import Experience, Sweep, SweepRun, TrainingExample, TrainingRun
+
+_HEADING_LINE = re.compile(r"^(#{1,6})\s+\S")
+
+# Statuses of experiences that belong to the current knowledge state.
+_CURRENT = ("pending", "trained")
+
+
+def _legacy_body(raw_content: str) -> str:
+    """Best-effort experience body for rows ingested before chunk_uid existed.
+
+    New rows get their chunk_uid from the exact body at ingestion time. Legacy
+    rows only kept raw_content = heading chain + "\\n" + body, so the leading
+    heading-chain lines (Markdown headings with strictly increasing level) are
+    stripped here. At least one line is always kept as the body.
+    """
+    lines = raw_content.split("\n")
+    k, last_level = 0, 0
+    while k < len(lines) - 1:
+        m = _HEADING_LINE.match(lines[k])
+        if not m or len(m.group(1)) <= last_level:
+            break
+        last_level = len(m.group(1))
+        k += 1
+    return "\n".join(lines[k:])
 
 
 class Database:
@@ -105,6 +131,56 @@ class Database:
             except sqlite3.OperationalError:
                 pass  # column already exists
 
+            # Migration: experience text identity (idempotent) + backfill
+            try:
+                con.execute("ALTER TABLE experiences ADD COLUMN chunk_uid TEXT")
+            except sqlite3.OperationalError:
+                pass  # column already exists
+            legacy = con.execute(
+                "SELECT id, raw_content FROM experiences WHERE chunk_uid IS NULL"
+            ).fetchall()
+            if legacy:
+                con.executemany(
+                    "UPDATE experiences SET chunk_uid = ? WHERE id = ?",
+                    [(chunk_uid(_legacy_body(r["raw_content"])), r["id"]) for r in legacy],
+                )
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_experiences_chunk_uid ON experiences(chunk_uid)"
+            )
+
+            # Migration: explicit training scope recorded on a sweep (idempotent)
+            try:
+                con.execute("ALTER TABLE sweeps ADD COLUMN scope_ids TEXT")
+            except sqlite3.OperationalError:
+                pass  # column already exists
+
+            # Controller decisions (sidecar, keyed by experience id) and
+            # per-probe quality-gate results (longitudinal eval log).
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS experience_control (
+                    experience_id          TEXT PRIMARY KEY,
+                    route                  TEXT,
+                    importance             REAL NOT NULL DEFAULT 0,
+                    surprise               REAL,
+                    consolidation_strength REAL NOT NULL DEFAULT 0,
+                    last_consolidated_at   TEXT,
+                    next_review_at         TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS experience_evals (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id        TEXT NOT NULL,
+                    experience_id TEXT NOT NULL,
+                    probe_variant TEXT NOT NULL,
+                    passed        INTEGER NOT NULL,
+                    score         REAL,
+                    ts            TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_experience_evals_exp
+                    ON experience_evals(experience_id);
+            """)
+
     # ------------------------------------------------------------------
     # source_files
     # ------------------------------------------------------------------
@@ -144,13 +220,16 @@ class Database:
             con.execute(
                 """
                 INSERT INTO experiences
-                    (id, source, raw_content, entities, content_hash, status, run_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, source, raw_content, entities, content_hash, status, run_id, created_at,
+                     chunk_uid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     exp.id, exp.source, exp.raw_content,
                     json.dumps(exp.entities), exp.content_hash,
                     exp.status, exp.run_id, exp.created_at,
+                    exp.chunk_uid if exp.chunk_uid is not None
+                    else chunk_uid(_legacy_body(exp.raw_content)),
                 ),
             )
 
@@ -197,7 +276,172 @@ class Database:
             status=row["status"],
             run_id=row["run_id"],
             created_at=row["created_at"],
+            chunk_uid=row["chunk_uid"],
         )
+
+    def get_experiences(self, ids: list[str]) -> list[Experience]:
+        """Experiences by id, in the order given (unknown ids are skipped)."""
+        if not ids:
+            return []
+        placeholders = ",".join("?" * len(ids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"SELECT * FROM experiences WHERE id IN ({placeholders})", ids
+            ).fetchall()
+        by_id = {r["id"]: self._row_to_experience(r) for r in rows}
+        return [by_id[i] for i in ids if i in by_id]
+
+    def first_seen_by_chunk_uid(self, uids: list[str]) -> dict[str, str]:
+        """Earliest created_at of any experience (any status) carrying each chunk_uid."""
+        if not uids:
+            return {}
+        placeholders = ",".join("?" * len(uids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"""
+                SELECT chunk_uid, MIN(created_at) AS first_seen FROM experiences
+                WHERE chunk_uid IN ({placeholders}) GROUP BY chunk_uid
+                """,
+                uids,
+            ).fetchall()
+        return {r["chunk_uid"]: r["first_seen"] for r in rows}
+
+    def count_cycles_since(self, ts: str) -> int:
+        """Number of consolidation cycles (sweeps rows, trained or not) started after ts."""
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT COUNT(*) AS n FROM sweeps WHERE created_at > ?", (ts,)
+            ).fetchone()
+            return row["n"]
+
+    # ------------------------------------------------------------------
+    # experience_control (controller decisions)
+    # ------------------------------------------------------------------
+
+    _CONTROL_FIELDS = (
+        "route", "importance", "surprise", "consolidation_strength",
+        "last_consolidated_at", "next_review_at",
+    )
+
+    def get_control(self, experience_ids: list[str]) -> dict[str, dict]:
+        """experience_control rows for the given ids, keyed by experience id."""
+        if not experience_ids:
+            return {}
+        placeholders = ",".join("?" * len(experience_ids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"SELECT * FROM experience_control WHERE experience_id IN ({placeholders})",
+                experience_ids,
+            ).fetchall()
+        return {r["experience_id"]: dict(r) for r in rows}
+
+    def latest_control_by_chunk_uid(self, uids: list[str]) -> dict[str, dict]:
+        """Most recent experience_control row per chunk_uid, across all snapshots.
+
+        Lets per-fact state (strength, review schedule) survive re-ingestion: when
+        a source changes, unchanged facts get new experience ids but keep their
+        chunk_uid. "Most recent" = the latest last_consolidated_at, then the
+        latest experience created_at.
+        """
+        if not uids:
+            return {}
+        placeholders = ",".join("?" * len(uids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"""
+                SELECT e.chunk_uid AS uid, c.*
+                FROM experience_control c
+                JOIN experiences e ON e.id = c.experience_id
+                WHERE e.chunk_uid IN ({placeholders})
+                ORDER BY COALESCE(c.last_consolidated_at, '') ASC, e.created_at ASC
+                """,
+                uids,
+            ).fetchall()
+        out: dict[str, dict] = {}
+        for r in rows:  # ascending order: the last row per uid wins
+            d = dict(r)
+            out[d.pop("uid")] = d
+        return out
+
+    def upsert_control(self, experience_id: str, **fields) -> None:
+        unknown = set(fields) - set(self._CONTROL_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown experience_control fields: {sorted(unknown)}")
+        with self._conn() as con:
+            con.execute(
+                "INSERT OR IGNORE INTO experience_control (experience_id) VALUES (?)",
+                (experience_id,),
+            )
+            if fields:
+                set_clause = ", ".join(f"{k} = ?" for k in fields)
+                con.execute(
+                    f"UPDATE experience_control SET {set_clause} WHERE experience_id = ?",
+                    [*fields.values(), experience_id],
+                )
+
+    # ------------------------------------------------------------------
+    # experience_evals (per-probe quality-gate log)
+    # ------------------------------------------------------------------
+
+    def add_experience_evals(self, rows: list[dict]) -> None:
+        """Insert per-probe results: dicts with run_id, experience_id,
+        probe_variant, passed, score, ts."""
+        if not rows:
+            return
+        with self._conn() as con:
+            con.executemany(
+                """
+                INSERT INTO experience_evals
+                    (run_id, experience_id, probe_variant, passed, score, ts)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (r["run_id"], r["experience_id"], r["probe_variant"],
+                     int(bool(r["passed"])), r.get("score"), r["ts"])
+                    for r in rows
+                ],
+            )
+
+    def get_experience_evals(
+        self, run_id: str | None = None, experience_ids: list[str] | None = None,
+    ) -> list[dict]:
+        conditions, params = [], []
+        if run_id is not None:
+            conditions.append("run_id = ?")
+            params.append(run_id)
+        if experience_ids is not None:
+            if not experience_ids:
+                return []
+            conditions.append(f"experience_id IN ({','.join('?' * len(experience_ids))})")
+            params.extend(experience_ids)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        with self._conn() as con:
+            rows = con.execute(
+                f"SELECT * FROM experience_evals {where} ORDER BY id ASC", params
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def evals_by_chunk_uid(self, uids: list[str]) -> dict[str, list[dict]]:
+        """All eval rows for every experience carrying each chunk_uid, oldest first."""
+        if not uids:
+            return {}
+        placeholders = ",".join("?" * len(uids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"""
+                SELECT e.chunk_uid AS uid, v.*
+                FROM experience_evals v
+                JOIN experiences e ON e.id = v.experience_id
+                WHERE e.chunk_uid IN ({placeholders})
+                ORDER BY v.id ASC
+                """,
+                uids,
+            ).fetchall()
+        out: dict[str, list[dict]] = {}
+        for r in rows:
+            d = dict(r)
+            out.setdefault(d.pop("uid"), []).append(d)
+        return out
 
     # ------------------------------------------------------------------
     # training_runs
@@ -391,12 +635,14 @@ class Database:
         with self._conn() as con:
             con.execute(
                 """
-                INSERT INTO sweeps (id, status, param_grid, total, created_at, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO sweeps (id, status, param_grid, total, created_at, completed_at,
+                                    scope_ids)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sweep.id, sweep.status, json.dumps(sweep.param_grid),
                     sweep.total, sweep.created_at, sweep.completed_at,
+                    json.dumps(sweep.scope_ids) if sweep.scope_ids is not None else None,
                 ),
             )
         return sweep
@@ -430,6 +676,7 @@ class Database:
             total=row["total"],
             created_at=row["created_at"],
             completed_at=row["completed_at"],
+            scope_ids=json.loads(row["scope_ids"]) if row["scope_ids"] else None,
         )
 
     # ------------------------------------------------------------------
@@ -522,6 +769,48 @@ class Database:
                 params,
             ).fetchall()
             return [self._row_to_run(r) for r in rows]
+
+    def get_latest_training_examples(self, experience_ids: list[str]) -> list[TrainingExample]:
+        """All non-validation training examples of each experience's most recent run.
+
+        Used by the explicit-scope (controller) curriculum: per experience, it
+        returns every training row written by the latest run that has training
+        rows for it, and never the held-out validation probe.
+        """
+        if not experience_ids:
+            return []
+        placeholders = ",".join("?" * len(experience_ids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"""
+                SELECT te.*
+                FROM training_examples te
+                INNER JOIN (
+                    SELECT t.experience_id, t.run_id
+                    FROM training_examples t
+                    INNER JOIN (
+                        SELECT experience_id, MAX(rowid) AS max_rowid
+                        FROM training_examples
+                        WHERE experience_id IN ({placeholders}) AND variant != 'validation'
+                        GROUP BY experience_id
+                    ) m ON t.rowid = m.max_rowid
+                ) latest ON te.experience_id = latest.experience_id
+                         AND te.run_id = latest.run_id
+                WHERE te.variant != 'validation'
+                ORDER BY te.rowid ASC
+                """,
+                experience_ids,
+            ).fetchall()
+            return [
+                TrainingExample(
+                    id=r["id"],
+                    run_id=r["run_id"],
+                    experience_id=r["experience_id"],
+                    variant=r["variant"],
+                    messages=json.loads(r["messages"]),
+                )
+                for r in rows
+            ]
 
     def get_cached_examples(self, experience_ids: list[str]) -> list[TrainingExample]:
         """Load the full training set of each already-trained experience.

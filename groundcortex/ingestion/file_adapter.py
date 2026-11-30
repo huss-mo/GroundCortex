@@ -7,6 +7,7 @@ from pathlib import Path
 
 from groundcortex.buffer.db import Database
 from groundcortex.config import GroundCortexConfig
+from groundcortex.identity import chunk_uid
 from groundcortex.ingestion.base import IngestionAdapter
 from groundcortex.pipeline.models import Experience
 
@@ -105,7 +106,17 @@ def _split_sections(content: str, config: GroundCortexConfig) -> list[str]:
     Each string has its parent heading chain prepended (when one exists) so the
     Q&A generator has full context about where the chunk appears in the document.
     """
-    chunks: list[str] = []
+    return [raw for raw, _body in split_sections_with_body(content, config)]
+
+
+def split_sections_with_body(content: str, config: GroundCortexConfig) -> list[tuple[str, str]]:
+    """Same cascade as _split_sections, returning (raw_content, body) pairs.
+
+    raw_content is the experience text as stored (heading chain + chunk); body is
+    the chunk alone, without the prepended heading chain. The body is what the
+    experience's chunk_uid identifies.
+    """
+    chunks: list[tuple[str, str]] = []
 
     for heading_chain, body in _split_on_headings(content, config.section_depth):
         if config.paragraph_split_enabled:
@@ -126,7 +137,7 @@ def _split_sections(content: str, config: GroundCortexConfig) -> list[str]:
             for chunk in word_chunks:
                 final = (heading_chain + "\n" + chunk).strip() if heading_chain else chunk.strip()
                 if final:
-                    chunks.append(final)
+                    chunks.append((final, chunk.strip()))
 
     return chunks
 
@@ -160,7 +171,7 @@ def parse_content(
     now = _now_iso()
     new_experiences: list[Experience] = []
 
-    for raw_content in _split_sections(content, config):
+    for raw_content, body in split_sections_with_body(content, config):
         exp = Experience(
             source=source_id,
             raw_content=raw_content,
@@ -168,6 +179,7 @@ def parse_content(
             content_hash=_sha256(raw_content),
             status="pending",
             created_at=now,
+            chunk_uid=chunk_uid(body),
         )
         db.add_experience(exp)
         new_experiences.append(exp)
