@@ -37,7 +37,7 @@ For a project overview and quick start, see [README.md](README.md).
     - [Usage Attribution](#usage-attribution)
     - [Surprise Probe](#surprise-probe)
     - [Routing](#routing)
-    - [Maturation](#maturation)
+    - [Maturation and Volatility](#maturation-and-volatility)
     - [Prioritization and Spaced Repetition](#prioritization-and-spaced-repetition)
     - [Training Scope and De-consolidation](#training-scope-and-de-consolidation)
     - [Control Metadata](#control-metadata)
@@ -586,8 +586,9 @@ The controller settings form their own group: every variable starts with `GROUND
 | `GROUNDCORTEX_CONTROLLER__BETA_IMPORTANCE` | Weight of usage importance in the priority. | `1.0` |
 | `GROUNDCORTEX_CONTROLLER__GAMMA_FORGETTING` | Weight of forgetting risk in the priority. | `1.0` |
 | `GROUNDCORTEX_CONTROLLER__BUDGET_K` | Maximum number of weight candidates selected by priority per run (rehearsal items come on top). | `50` |
-| `GROUNDCORTEX_CONTROLLER__MATURATION_CYCLES` | Consolidation cycles an experience's text must have existed before it may enter the weights. `0` disables the gate. | `1` |
-| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MAX` | An experience whose source revision count exceeds this is volatile (routed to retrieval). | `20` |
+| `GROUNDCORTEX_CONTROLLER__MATURATION_CYCLES` | Consolidation cycles an experience's exact text must have existed before it may enter the weights. `0` disables the gate. | `1` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_WINDOW` | Number of consolidation cycles (the current one included) during which an in-place edit of a fact counts toward its volatility. | `3` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MIN_EDITS` | A fact edited at least this many times within the window is volatile and routed to retrieval. `0` disables volatility. | `2` |
 | `GROUNDCORTEX_CONTROLLER__MIN_ACCESS_COUNT` | Retrieval count at which an experience counts as frequently used. | `2` |
 | `GROUNDCORTEX_CONTROLLER__SR_INITIAL_INTERVAL` | Spaced repetition: first review interval, days. | `1.0` |
 | `GROUNDCORTEX_CONTROLLER__SR_EASE` | Spaced repetition: interval growth factor per successful consolidation. | `2.5` |
@@ -597,20 +598,31 @@ The training hyperparameters are not affected by the controller.
 
 ### What a Controlled Run Does
 
-The controller plugs into the run at a single point - after ingestion, before the training dataset is built. Ingestion, the early exit when nothing is pending, example generation, training, the quality gate and the hot-swap are unchanged. For each run:
+The controller plugs into the run at a single point - after ingestion, before the training dataset is built. Ingestion, example generation, training, the quality gate and the hot-swap are unchanged. For each run:
 
 1. **Feed.** Fetch the usage feed and apply the [fingerprint gate](#chunk-identity-and-fingerprint). Any problem means *usage absent*.
-2. **Attribution** (only when usage is present). Re-read each source, rebuild the fast store's chunks in memory with the [replica chunker](#replica-chunker), and give every experience the usage of the chunks that contain it ([Usage Attribution](#usage-attribution)).
+2. **Attribution** (only when usage is present). Re-read each source, rebuild the fast store's chunks in memory with the [replica chunker](#replica-chunker), and give every experience the usage of its home chunk ([Usage Attribution](#usage-attribution)).
 3. **Surprise.** Score every current experience with the [surprise probe](#surprise-probe).
-4. **Routing.** Route each experience to `weights`, `retrieve`, `both` or `discard` ([Routing](#routing)).
-5. **Maturation.** Hold back weight candidates whose text is too new ([Maturation](#maturation)).
+4. **Churn.** Measure each fact's uid age and recent in-place edits ([Maturation and Volatility](#maturation-and-volatility)).
+5. **Routing and maturation.** Route each experience to `weights`, `retrieve`, `both` or `discard` ([Routing](#routing)), and hold back weight candidates whose text is too new.
 6. **Prioritization.** Rank the weight candidates, take the top `BUDGET_K` and add the spaced-repetition rehearsal set ([Prioritization and Spaced Repetition](#prioritization-and-spaced-repetition)).
 7. **Scope.** Hand the selected ids to the training run, which trains on exactly those experiences plus the standard regularization examples.
 8. **After the run.** When the new adapter passes the quality gate and is activated, update each trained experience's consolidation strength and review schedule.
 
 Each decision is logged (`Controller decision {...}` lines, one JSON object per experience) and the routes, scores and schedules are stored in `experience_control` ([Control Metadata](#control-metadata)).
 
-A missing, unreachable, stale or mismatched feed never blocks or fails a run: the run continues on surprise alone. Any unexpected controller error is logged and the run falls back to the default scope (all `pending` + `trained`). If the controller selects nothing, the run records the cycle and returns `status="skipped"`, `reason="empty_scope"` without training; the pending experiences stay pending and are reconsidered on the next run.
+A missing, unreachable, stale or mismatched feed never blocks or fails a run: the run continues on surprise alone. Any unexpected controller error is logged and the run falls back to the default scope (all `pending` + `trained`).
+
+**Cycles.** Every consolidation trigger (cron, MCP, `--train`) is a *cycle*, and the controller runs on every cycle - also when no source changed and nothing is pending - because maturation and volatility advance per cycle. A cycle trains only when there is something to change:
+
+| Situation | Result |
+|---|---|
+| Pending experiences and a non-empty selection | Train (as without the controller) |
+| Nothing pending, selection holds different texts than the active adapter | Train (for example, facts just matured or usage changed the ranking) |
+| Nothing pending, selection holds exactly the active adapter's texts (compared by `chunk_uid`) | `status="skipped"`, `reason="scope_unchanged"` |
+| Empty selection | `status="skipped"`, `reason="empty_scope"`; pending experiences stay pending |
+
+Every skipped cycle is still recorded (a `sweeps` row without trials), so cycle counts advance. Each cycle runs the feed fetch and the surprise probe (forward passes only), so with the controller on a cron trigger costs a few seconds even when nothing trains.
 
 ### Usage Feed Contract
 
@@ -635,7 +647,7 @@ The feed is a JSON document served at `<FEED_BASE_URL>/<FEED_WORKSPACE>/signals.
 }
 ```
 
-One record per search chunk of the fast store: `chunk_uid` identifies the chunk's text, `retrieval_count` counts search responses that returned it, `last_accessed_at` is the latest such response (or `null`), and `source_revision_count` counts content changes of its source file.
+One record per search chunk of the fast store: `chunk_uid` identifies the chunk's text, `retrieval_count` counts search responses that returned it, `last_accessed_at` is the latest such response (or `null`), and `source_revision_count` counts content changes of its source file. `source_revision_count` is per file - every chunk of a file carries the same value - so the controller records it (in the decision log) as context only and never uses it for routing; volatility is measured per fact by GroundCortex itself ([Maturation and Volatility](#maturation-and-volatility)).
 
 The feed is used only when all of the following hold; otherwise usage is treated as absent for the whole run:
 
@@ -699,14 +711,15 @@ Source text is chunked after normalizing `\r\n` and `\r` to `\n`, as the fast st
 
 ### Usage Attribution
 
-The fast store reports usage per search chunk (hundreds of tokens); GroundCortex trains on smaller *experiences* (heading → paragraph → ~50-word windows, with the heading chain prepended). Attribution maps each experience to the chunk(s) containing it:
+The fast store reports usage per search chunk (hundreds of tokens); GroundCortex trains on smaller *experiences* (heading → paragraph → ~50-word windows, with the heading chain prepended). Attribution maps each experience to its **home chunk**:
 
 - For each source, the controller re-reads the current text and checks that its SHA-256 equals the hash stored at ingestion; a source that changed since ingestion (or cannot be read) gets no usage this run.
 - The experience's **body** is recovered by re-running GroundCortex's own splitter over the same text: the split chunk *without* the prepended heading chain. Word windows are space-joined, so both the body and each replica chunk are canonicalized and whitespace-collapsed before a substring test.
-- An experience contained in several chunks (the overlap carry repeats text in the next chunk, and often in the one after) combines them: `retrieval_count` = **max**, `last_accessed_at` = most recent, `source_revision_count` = max. Max, not sum, because overlapping windows repeat the same text. Duplicate feed records for the same `chunk_uid` (identical text in two files) are combined the same way.
-- An experience contained in no chunk, or only in chunks absent from the feed, has *unknown* usage and is routed as in surprise-only mode.
+- The home chunk is the **first** replica chunk (in document order) that contains the body. The overlap carry only repeats text at the start of *later* chunks, so the first containing chunk is where the experience appears as new content; later chunks that contain it only as carry are ignored. The experience inherits the home chunk's `retrieval_count` and `last_accessed_at`. (The decision log also reports `windows`, the number of chunks containing the experience.)
+- Duplicate feed records for the same `chunk_uid` (identical text in two files) are combined with max / most recent.
+- An experience contained in no chunk, or whose home chunk is absent from the feed, has *unknown* usage and is routed as in surprise-only mode.
 
-**Usage is window-granular.** All experiences in one chunk share its usage, and because of the overlap carry an experience also inherits retrievals of the next chunks that repeat it. With short entries (for example GroundMemory's `MEMORY.md`, one timestamped heading per fact) an 80-token carry spans several entries, so a fact can inherit hits caused by its neighbours. Experiences within a window are distinguished by surprise and exactness, not by usage.
+**Usage is window-granular.** All experiences whose home is the same chunk share its usage; experiences within a window are distinguished by surprise and exactness, not by usage. A search hit on a later chunk that matched an experience's text only through the overlap carry is not credited to it.
 
 **Ephemeral.** Replica chunks and the experience → chunk mapping are rebuilt in memory on every run and discarded afterwards. They are never written to the database: they are a pure function of the current source text and the replica settings, and any stored copy would go stale when the source changes. Only the resulting decisions persist.
 
@@ -724,27 +737,37 @@ Surprise is the served model's **mean per-token negative log-likelihood (nats)**
 Each experience is scored on three features:
 
 - **Exactness** - the body contains digits, codes (`AB-12`), quoted or back-ticked strings, URLs or e-mail addresses.
-- **Volatility** - `source_revision_count > VOLATILITY_MAX`.
-- **Frequency** - `retrieval_count >= MIN_ACCESS_COUNT`.
+- **Volatility** - the fact was edited in place at least `VOLATILITY_MIN_EDITS` times within the last `VOLATILITY_WINDOW` cycles ([Maturation and Volatility](#maturation-and-volatility)). Measured by GroundCortex, so it applies with or without usage.
+- **Frequency** - `retrieval_count >= MIN_ACCESS_COUNT` (home chunk).
 
 | Condition (first match) | Route |
 |---|---|
+| Volatile | `retrieve` |
 | Usage unknown, exact | `both` |
 | Usage unknown, not exact | `weights` |
-| Volatile | `retrieve` |
 | Exact and frequent | `both` |
 | Exact | `retrieve` |
 | Frequent | `weights` |
 | Never retrieved (`retrieval_count = 0`) | `discard` |
 | Otherwise | `retrieve` |
 
-`weights` and `both` are weight candidates. `retrieve` leaves the knowledge to the fast store; `discard` marks never-used one-offs. Neither is trained. With usage unknown, every experience stays a weight candidate and selection runs on surprise alone.
+`weights` and `both` are weight candidates. `retrieve` leaves the knowledge to the fast store; `discard` marks never-used one-offs. Neither is trained. With usage unknown, every non-volatile experience stays a weight candidate and selection runs on surprise alone.
 
 The policy is a class (`HeuristicPolicy`) with `route`, `importance` and `priority` methods and its thresholds and weights come from config, so a learned policy can replace it by implementing the same methods.
 
-### Maturation
+### Maturation and Volatility
 
-A weight candidate may only enter the weights once its text has existed for `MATURATION_CYCLES` consolidation cycles: the number of consolidation runs started since the experience's `chunk_uid` was first ingested must be at least `MATURATION_CYCLES`. A revised fact has new text and therefore a new `chunk_uid`, so it waits again. Maturation is measured per fact rather than per file because many sources (an append-only `MEMORY.md`, for example) change with every new entry. A cycle is any run that reaches scope selection, including one that selects nothing.
+Both are measured per fact, on the GroundCortex side, from how the fact's text identity (`chunk_uid`) changes across ingestion snapshots. The fast store's file-level revision count is not used: every chunk of a file shares it, so it cannot tell facts apart.
+
+**uid age** - the number of consolidation [cycles](#what-a-controlled-run-does) started since the fact's exact text (`chunk_uid`) was first ingested. Editing a fact in place gives it new text, hence a new `chunk_uid` and an age of 0.
+
+**Maturation.** A weight candidate may only enter the weights once its uid age is at least `MATURATION_CYCLES`. New and freshly edited facts wait in the fast store for that many cycles. Immature candidates keep their route; they are just not selected this cycle.
+
+**In-place edits.** For each source, the controller replays GroundCortex's own ingestion history (every snapshot, including superseded experiences). Within a snapshot, each experience has a *slot*: its heading chain plus its position among the experiences under that same heading chain. Between two consecutive snapshots, a slot counts as **edited** when its `chunk_uid` changed, the old text no longer appears anywhere in the new snapshot, and the new text did not appear anywhere in the old one. Facts that only move (because an entry above them was deleted or inserted under the same heading) therefore do not count as edits, and neither do appended entries (they create new slots).
+
+**Volatility.** A fact whose slot was edited at least `VOLATILITY_MIN_EDITS` times within the last `VOLATILITY_WINDOW` cycles (the current cycle included) is volatile and routed to `retrieve`: it is still changing, so it stays in the fast store. An edit stops counting `VOLATILITY_WINDOW` cycles after the cycle in which it was ingested. With the defaults (2 edits within 3 cycles), a single correction only resets maturation, while a fact that keeps being rewritten is kept out of the weights.
+
+The decision log reports `uid_age`, `slot_edits` and `volatile` for every experience. Slots rely on heading chains being stable across edits: a fast-store edit that also rewrites the entry's heading (or changes how the body is split into experiences) breaks the link, and the edited fact is seen as a new fact (uid age 0, no edit counted).
 
 ### Prioritization and Spaced Repetition
 
@@ -763,7 +786,7 @@ After a run whose adapter passes the quality gate and is activated, each trained
 - `interval = min(SR_MAX_INTERVAL, SR_INITIAL_INTERVAL · SR_EASE^(strength - 1))` days (`SR_INITIAL_INTERVAL` at strength 0);
 - `last_consolidated_at = now`, `next_review_at = now + interval`.
 
-A `no-pass` adapter is not served, so it changes nothing. The controller only runs when consolidation runs, which still requires new `pending` experiences; a due review does not trigger a run by itself.
+A `no-pass` adapter is not served, so it changes nothing. A review falling due takes effect at the next cycle. Because every adapter trains from base on its whole scope, a due item that is already in the active adapter does not by itself cause retraining: when the selection's texts equal the active adapter's, the cycle is skipped (`scope_unchanged`).
 
 ### Training Scope and De-consolidation
 
@@ -800,10 +823,10 @@ Consolidation trains on experiences verbatim, expanded into the usual Q&A varian
 
 ### Limitations
 
-- Usage is window-granular and the overlap carry lets a fact inherit its neighbours' retrievals ([Usage Attribution](#usage-attribution)).
-- `source_revision_count` is per file. For an append-only file it grows with every new entry, so `VOLATILITY_MAX` must be set relative to how often the file is appended to.
+- Usage is window-granular: experiences sharing a home chunk share its usage ([Usage Attribution](#usage-attribution)).
 - An experience whose body crosses a fast-store chunk boundary (for example a paragraph split between two chunks) matches no chunk and has unknown usage.
-- A due review only takes effect on the next consolidation run; runs still require new pending experiences.
+- Edit tracking relies on stable heading chains and positions ([Maturation and Volatility](#maturation-and-volatility)); an edit that also changes the entry's heading, or splits it into a different number of experiences, is seen as removing one fact and adding another.
+- Appended corrections are not linked to the fact they correct; in-place edits are the supported way to revise a fact.
 
 ---
 
@@ -1248,7 +1271,7 @@ Pydantic models shared across the pipeline: `Experience`, `TrainingExample`, `Tr
 
 #### `pipeline/scope.py` - Training Scope Strategies
 
-`ScopeStrategy.select(db, run_id)` returns the experience ids a run trains on, or `None` for the default scope (all `pending` + `trained`). `SubsetScope(ids)` trains on a fixed list. `after_run()` is called once the run's adapter is registered.
+`ScopeStrategy.select(db, run_id)` returns the experience ids a run trains on, or `None` for the default scope (all `pending` + `trained`). `SubsetScope(ids)` trains on a fixed list. `after_run()` is called once the run's adapter is registered. A strategy with `runs_without_pending = True` (the controller) is consulted even when nothing is pending; its `scope_unchanged()` then decides whether the run trains or is skipped.
 
 #### `controller.py` - Consolidation Controller
 
@@ -1273,7 +1296,7 @@ Imported only when `GROUNDCORTEX_CONTROLLER__ENABLED=true`. Holds the chunk-iden
 `run_consolidation(trigger, db, config, inference_manager)` is the single function called by both the MCP tool and the cron scheduler. It:
 
 1. Runs all ingestion adapters.
-2. Checks `count_pending()` - returns `"skipped"` if zero.
+2. Checks `count_pending()` - returns `"skipped"` if zero (with the controller enabled, the run continues and the controller decides; see [Cycles](#what-a-controlled-run-does)).
 3. Asks the scope strategy for the training scope: the default (all `pending` + `trained`), or the [Consolidation Controller](#consolidation-controller) when `GROUNDCORTEX_CONTROLLER__ENABLED=true`. This is the only point where the controller is plugged in; when it is disabled it is not imported.
 4. Builds the training dataset via `CurriculumManager`, passing `inference_manager.generate_base` as the example generation function.
 5. If `offload_during_training=true`: calls `inference_manager.offload()` to release the model from memory before training starts.
@@ -1524,7 +1547,8 @@ The `GROUNDCORTEX_CONTROLLER__*` group (double underscore) configures the contro
 | `GROUNDCORTEX_CONTROLLER__GAMMA_FORGETTING` | `1.0` |
 | `GROUNDCORTEX_CONTROLLER__BUDGET_K` | `50` |
 | `GROUNDCORTEX_CONTROLLER__MATURATION_CYCLES` | `1` |
-| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MAX` | `20` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_WINDOW` | `3` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MIN_EDITS` | `2` |
 | `GROUNDCORTEX_CONTROLLER__MIN_ACCESS_COUNT` | `2` |
 | `GROUNDCORTEX_CONTROLLER__SR_INITIAL_INTERVAL` | `1.0` |
 | `GROUNDCORTEX_CONTROLLER__SR_EASE` | `2.5` |
