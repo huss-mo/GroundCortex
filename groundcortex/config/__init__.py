@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 if TYPE_CHECKING:
@@ -53,6 +53,49 @@ def _env_file_paths() -> tuple[str, str]:
     return (str(root / ".env"), ".env")
 
 
+class ControllerConfig(BaseModel):
+    """Consolidation controller settings (env prefix ``GROUNDCORTEX_CONTROLLER__``).
+
+    Every field is inert while ``enabled`` is false: the controller module is
+    then never imported and consolidation behaves exactly as without it.
+    """
+
+    enabled: bool = False
+
+    # Fast-store usage feed: GET <feed_base_url>/<feed_workspace>/signals.json
+    feed_base_url: str = ""
+    feed_token: str = ""
+    feed_workspace: str = "default"
+    feed_timeout: float = 10.0       # seconds
+    feed_max_age: float = 86400.0    # seconds; an older feed is treated as absent
+
+    # Replica of the fast store's search chunker (must match the feed's fingerprint)
+    chunk_tokens: int = 400
+    chunk_overlap: int = 80
+    chunk_tokenizer: Literal["len4", "tiktoken"] = "len4"
+
+    # Prioritisation: priority = alpha*surprise + beta*importance + gamma*forgetting_risk
+    alpha_surprise: float = 1.0
+    beta_importance: float = 1.0
+    gamma_forgetting: float = 1.0
+    budget_k: int = 50               # max experiences selected by priority per run
+
+    # Routing
+    maturation_cycles: int = 1       # consolidation runs a fact's text must survive before weights
+    volatility_max: int = 20         # source_revision_count above this => volatile
+    min_access_count: int = 2        # retrieval_count at or above this => frequent
+
+    # Spaced repetition (SM-2 style), intervals in days
+    sr_initial_interval: float = 1.0
+    sr_ease: float = 2.5
+    sr_max_interval: float = 30.0
+
+    @field_validator("chunk_tokenizer", mode="before")
+    @classmethod
+    def lower_tokenizer(cls, v: object) -> object:
+        return v.strip().lower() if isinstance(v, str) else v
+
+
 class GroundCortexConfig(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="GROUNDCORTEX_",
@@ -60,6 +103,9 @@ class GroundCortexConfig(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         env_ignore_empty=True,
+        # Only the nested `controller` group uses "__" (GROUNDCORTEX_CONTROLLER__ENABLED);
+        # every other setting stays a flat GROUNDCORTEX_* variable.
+        env_nested_delimiter="__",
     )
 
     # Root directory for all data (adapters, database, logs, pid file)
@@ -149,6 +195,9 @@ class GroundCortexConfig(BaseSettings):
 
     # Request logging
     log_requests: bool = False
+
+    # Consolidation controller (GROUNDCORTEX_CONTROLLER__*); off by default
+    controller: ControllerConfig = Field(default_factory=ControllerConfig)
 
     # ------------------------------------------------------------------
     # Validators

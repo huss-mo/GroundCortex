@@ -32,10 +32,21 @@ async def run_consolidation(
 
     Delegates to run_sweep() which handles both single-run and multi-trial
     sweeps through a unified code path.
+
+    Training scope seam: with GROUNDCORTEX_CONTROLLER__ENABLED=false (default)
+    the controller module is never imported and run_sweep uses the default
+    scope (all pending + trained experiences). When enabled, the controller is
+    passed in as the scope strategy and chooses the experience subset.
     """
     logger.info("Consolidation triggered by: %s", trigger)
     from groundcortex.sweep import run_sweep
-    return await run_sweep(trigger, db, config, inference_manager)
+    if not config.controller.enabled:
+        return await run_sweep(trigger, db, config, inference_manager)
+    from groundcortex.controller import ControllerScope
+    return await run_sweep(
+        trigger, db, config, inference_manager,
+        scope_strategy=ControllerScope(config, inference_manager),
+    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
