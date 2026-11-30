@@ -81,8 +81,9 @@ class ControllerConfig(BaseModel):
     budget_k: int = 50               # max experiences selected by priority per run
 
     # Routing
-    maturation_cycles: int = 1       # consolidation runs a fact's text must survive before weights
-    volatility_max: int = 20         # source_revision_count above this => volatile
+    maturation_cycles: int = 1       # cycles a fact's exact text must exist before entering weights
+    volatility_window: int = 3       # cycles an in-place edit of a fact counts toward volatility
+    volatility_min_edits: int = 2    # edits of a fact within the window => volatile (0 = off)
     min_access_count: int = 2        # retrieval_count at or above this => frequent
 
     # Spaced repetition (SM-2 style), intervals in days

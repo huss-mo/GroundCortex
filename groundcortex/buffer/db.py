@@ -306,6 +306,31 @@ class Database:
             ).fetchall()
         return {r["chunk_uid"]: r["first_seen"] for r in rows}
 
+    def get_source_history(self, source: str) -> list[dict]:
+        """Every experience ever ingested from source (any status), in insertion order."""
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT id, raw_content, chunk_uid, created_at, status FROM experiences "
+                "WHERE source = ? ORDER BY rowid ASC",
+                (source,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def nth_latest_cycle_start(self, n: int) -> str:
+        """created_at of the n-th most recent consolidation cycle (sweeps row).
+
+        "" when fewer than n cycles exist (every timestamp is newer); for n <= 0
+        "9999", which no ISO timestamp exceeds.
+        """
+        if n <= 0:
+            return "9999"  # sorts after every ISO 8601 timestamp
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT created_at FROM sweeps ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+                (n - 1,),
+            ).fetchone()
+        return row["created_at"] if row else ""
+
     def count_cycles_since(self, ts: str) -> int:
         """Number of consolidation cycles (sweeps rows, trained or not) started after ts."""
         with self._conn() as con:

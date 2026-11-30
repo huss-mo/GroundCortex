@@ -20,6 +20,14 @@ class ScopeStrategy:
     """Default scope: all current knowledge (pending + trained)."""
 
     name = "all-current"
+    # False: a run with no pending experiences exits early (standard behaviour).
+    # True: select() is called on every run; scope_unchanged() then decides
+    # whether a run without pending experiences trains.
+    runs_without_pending = False
+
+    def scope_unchanged(self, db: "Database", scope_ids: list[str]) -> bool:
+        """Only consulted when runs_without_pending is True and nothing is pending."""
+        return False
 
     def select(self, db: "Database", run_id: str) -> list[str] | None:
         """Return the experience ids to train on, or None for the default scope.

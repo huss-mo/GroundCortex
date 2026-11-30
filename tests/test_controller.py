@@ -412,7 +412,7 @@ class TestAttribution:
         usage = attribute_usage(exps, texts, feed, cfg, token_counter("len4"))
         assert all(usage[e.id] is not None for e in exps)
 
-    def test_overlapping_chunks_combined_with_max(self, tmp_path, db):
+    def test_home_chunk_is_first_containing_chunk(self, tmp_path, db):
         from groundcortex.controller import (
             _ws, attribute_usage, load_source_texts, replica_chunks, token_counter,
         )
@@ -428,11 +428,33 @@ class TestAttribution:
         feed = _feed_for(MEMORY_MD, counts=counts, revisions=3)
         texts = load_source_texts([driftwood.source], db, cfg)
         usage = attribute_usage([driftwood], texts, feed, cfg, token_counter("len4"))[driftwood.id]
-        assert usage.retrieval_count == 7          # max, not sum (9)
+        assert usage.retrieval_count == 2          # home chunk only; carry hits ignored
         assert usage.windows == len(holders)
-        assert usage.source_revision_count == 3
+        assert usage.source_revision_count == 3    # context only
         assert usage.last_accessed_at is not None
         assert _ws(" a\n  b ") == "a b"
+
+    def test_carry_hits_do_not_leak_to_earlier_fact(self, tmp_path, db):
+        from groundcortex.controller import attribute_usage, load_source_texts, replica_chunks, token_counter
+        cfg, _ = _ingest(tmp_path, db)
+        chunks = replica_chunks(MEMORY_MD)
+        last = len(chunks) - 1                     # home of the badge-code fact, carries all others
+        feed = _feed_for(MEMORY_MD, counts={last: 9})
+        exps = db.get_training_scope()
+        texts = load_source_texts([exps[0].source], db, cfg)
+        usage = attribute_usage(exps, texts, feed, cfg, token_counter("len4"))
+        got = {e.raw_content.split("\n")[-1][:12]: usage[e.id].retrieval_count for e in exps}
+        assert got == {"The research": 0, "Mara prefers": 0, "The badge co": 9}
+
+    def test_home_chunk_missing_from_feed_is_unknown(self, tmp_path, db):
+        from groundcortex.controller import attribute_usage, load_source_texts, chunk_uid, replica_chunks, token_counter
+        cfg, _ = _ingest(tmp_path, db)
+        feed = _feed_for(MEMORY_MD, counts={3: 5})
+        home = replica_chunks(MEMORY_MD)[1]        # Driftwood's home chunk
+        feed["chunks"] = [r for r in feed["chunks"] if r["chunk_uid"] != chunk_uid(home)]
+        drift = _exp_by_text(db, "Driftwood")
+        texts = load_source_texts([drift.source], db, cfg)
+        assert attribute_usage([drift], texts, feed, cfg, token_counter("len4"))[drift.id] is None
 
     def test_word_split_windows_match_across_line_breaks(self, tmp_path, db):
         from groundcortex.controller import attribute_usage, load_source_texts, token_counter
@@ -496,17 +518,24 @@ class TestPolicy:
         assert self._p().is_exact(text) is exact
 
     def test_routes(self):
-        p = self._p(volatility_max=5, min_access_count=2)
-        r = lambda body, u: p.route(p.features(body, u))  # noqa: E731
+        p = self._p(volatility_min_edits=2, min_access_count=2)
+        r = lambda body, u, edits=0: p.route(p.features(body, u, edits))  # noqa: E731
         plain, exact = "Mara prefers green tea.", "Door code QX-4471."
         assert r(plain, None) == "weights"            # usage absent: surprise-only
         assert r(exact, None) == "both"
-        assert r(plain, self._u(9, rev=6)) == "retrieve"   # volatile
+        assert r(plain, self._u(9), edits=2) == "retrieve"   # volatile (edited twice)
+        assert r(plain, None, edits=2) == "retrieve"         # volatility is local: no feed needed
+        assert r(plain, self._u(9), edits=1) == "weights"    # one edit: not volatile
+        assert r(plain, self._u(9, rev=500)) == "weights"    # file-level revisions ignored
         assert r(exact, self._u(9)) == "both"              # exact + frequent
         assert r(exact, self._u(0)) == "retrieve"          # exact, rarely used
         assert r(plain, self._u(3)) == "weights"           # stable + frequent
         assert r(plain, self._u(0)) == "discard"           # never-accessed one-off
         assert r(plain, self._u(1)) == "retrieve"          # else
+
+    def test_volatility_disabled_with_zero_min_edits(self):
+        p = self._p(volatility_min_edits=0)
+        assert p.features("text", None, slot_edits=9).volatile is False
 
     def test_priority_formula(self):
         p = self._p(alpha_surprise=2.0, beta_importance=3.0, gamma_forgetting=5.0)
@@ -914,3 +943,126 @@ class TestRunConsolidationWithController:
 def _write_and_cfg(tmp_path, **kw):
     path = _write_source(tmp_path)
     return _cfg(tmp_path, source_paths=[path], **kw), path
+
+
+# ---------------------------------------------------------------------------
+# Per-fact churn: uid age, in-place edits, volatility window
+# ---------------------------------------------------------------------------
+
+EDITED = MEMORY_MD.replace("green tea over coffee", "black coffee over tea")
+
+
+def _reingest(cfg, db, path, text):
+    path.write_bytes(text.encode("utf-8"))
+    FileAdapter(cfg, db).ingest()
+
+
+def _cycle(db):
+    """Record one consolidation cycle (a sweeps row), as a run would."""
+    from groundcortex.pipeline.models import Sweep
+    db.create_sweep(Sweep(param_grid=[], total=0, status="complete"))
+
+
+class TestChurn:
+    def test_in_place_edit_counts_for_that_slot_only(self, tmp_path, db):
+        from groundcortex.controller import slot_edit_times
+        cfg, path = _ingest(tmp_path, db)
+        _reingest(cfg, db, path, EDITED)
+        times = slot_edit_times(db.get_source_history(f"file:{path}"))
+        by_text = {e.raw_content.split("\n")[-1][:10]: len(times[e.id])
+                   for e in db.get_training_scope()}
+        assert by_text == {"The resear": 0, "Mara prefe": 1, "The badge ": 0}
+
+    def test_append_and_shift_are_not_edits(self, tmp_path, db):
+        from groundcortex.controller import slot_edit_times
+        cfg, path = _ingest(tmp_path, db)
+        appended = MEMORY_MD + "\n## 2026-11-01 10:10\n\nThe lab kettle is broken again this week.\n"
+        _reingest(cfg, db, path, appended)        # same heading as the badge entry: ordinal 1
+        # delete the first entry under that heading: the kettle fact shifts to ordinal 0
+        deleted = appended.replace(
+            "## 2026-11-01 10:10\n\nThe badge code for the north door is QX-4471.\n\n", "")
+        assert deleted.count("## 2026-11-01 10:10") == 1
+        _reingest(cfg, db, path, deleted)
+        times = slot_edit_times(db.get_source_history(f"file:{path}"))
+        assert all(v == [] for v in times.values())
+
+    def test_two_edits_make_fact_volatile_until_window_passes(self, tmp_path, db):
+        from groundcortex.controller import ControllerScope
+        cfg, path = _ingest(tmp_path, db, controller={"volatility_window": 2,
+                                                      "volatility_min_edits": 2})
+        ctl = ControllerScope(cfg, FakeManager())
+
+        def decide():
+            with _serve(exc=httpx.ConnectError("down")):
+                ctl.select(db, "s")
+            _cycle(db)
+            return {d.experience_id: d for d in ctl.last_report.decisions}
+
+        decide()                                                   # cycle 1
+        _reingest(cfg, db, path, EDITED)
+        d = decide()                                               # cycle 2: one edit
+        tea = _exp_by_text(db, "coffee over tea")
+        assert (d[tea.id].slot_edits, d[tea.id].volatile, d[tea.id].route) == (1, False, "weights")
+        assert d[tea.id].uid_age == 0
+        _reingest(cfg, db, path, MEMORY_MD.replace("green tea over coffee", "oolong over coffee"))
+        d = decide()                                               # cycle 3: second edit
+        tea = _exp_by_text(db, "oolong")
+        assert (d[tea.id].slot_edits, d[tea.id].volatile, d[tea.id].route) == (2, True, "retrieve")
+        assert tea.id not in ctl.last_report.selected_ids
+        drift = _exp_by_text(db, "Driftwood")
+        assert d[drift.id].uid_age == 2 and d[drift.id].route == "weights"
+        d = decide()                                               # cycle 4: no edits
+        assert (d[tea.id].slot_edits, d[tea.id].volatile) == (1, False)   # cycle-2 edit aged out
+        assert d[tea.id].uid_age == 1
+
+    def test_maturation_uses_uid_age(self, tmp_path, db):
+        from groundcortex.controller import ControllerScope
+        cfg, path = _ingest(tmp_path, db, controller={"maturation_cycles": 1})
+        ctl = ControllerScope(cfg, FakeManager())
+        with _serve(exc=httpx.ConnectError("down")):
+            assert ctl.select(db, "s1") == []
+        _cycle(db)
+        _reingest(cfg, db, path, EDITED)            # edited fact: new text, age 0 again
+        with _serve(exc=httpx.ConnectError("down")):
+            selected = ctl.select(db, "s2")
+        tea = _exp_by_text(db, "coffee over tea")
+        assert len(selected) == 2 and tea.id not in selected
+
+
+class TestRunsWithoutPending:
+    def test_unchanged_scope_skips_training_and_records_cycle(self, tmp_path, db):
+        from groundcortex.consolidator import run_consolidation
+        cfg, _ = _write_and_cfg(tmp_path)
+        ctx, trainer = _patch_trainer(str(tmp_path / "adapters" / "t0"))
+        with ctx, _serve(exc=httpx.ConnectError("down")):
+            first = _run(run_consolidation("mcp", db, cfg, FakeManager()))
+            second = _run(run_consolidation("mcp", db, cfg, FakeManager()))
+        assert first["status"] == "complete"
+        assert second == {"status": "skipped", "reason": "scope_unchanged",
+                          "new_experiences": 0, "total_pending": 0}
+        trainer.train.assert_called_once()
+        assert db.count_cycles_since("") == 2
+
+    def test_matured_facts_train_without_new_pending(self, tmp_path, db):
+        from groundcortex.consolidator import run_consolidation
+        cfg, _ = _write_and_cfg(tmp_path, controller={"maturation_cycles": 1, "budget_k": 50})
+        ctx, trainer = _patch_trainer(str(tmp_path / "adapters" / "t0"))
+        with ctx, _serve(exc=httpx.ConnectError("down")):
+            r1 = _run(run_consolidation("mcp", db, cfg, FakeManager()))
+            r2 = _run(run_consolidation("mcp", db, cfg, FakeManager()))
+            r3 = _run(run_consolidation("mcp", db, cfg, FakeManager()))
+        assert r1["reason"] == "empty_scope"        # all brand new: immature
+        assert r2["status"] == "complete" and r2["scope"]["experiences"] == 3
+        assert r3["reason"] == "scope_unchanged"
+        trainer.train.assert_called_once()
+
+    def test_changed_selection_trains_without_pending(self, tmp_path, db):
+        from groundcortex.consolidator import run_consolidation
+        cfg, _ = _write_and_cfg(tmp_path, controller={"budget_k": 2})
+        ctx, trainer = _patch_trainer(str(tmp_path / "adapters" / "t0"))
+        with ctx, _serve(exc=httpx.ConnectError("down")):
+            _run(run_consolidation("mcp", db, cfg, FakeManager(nll={"Driftwood": 3, "green": 2})))
+            r = _run(run_consolidation("mcp", db, cfg, FakeManager(nll={"QX-4471": 9})))
+        assert r["status"] == "complete"
+        assert trainer.train.call_count == 2
+        assert _exp_by_text(db, "QX-4471").id in db.get_run_by_version(r["version"]).experience_ids

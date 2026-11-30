@@ -110,7 +110,8 @@ async def run_sweep(
         total_new = len(new_from_files) + len(remote_new)
         logger.info("Ingestion complete. New pending experiences: %d", total_new)
 
-        if db.count_pending() == 0:
+        pending_now = db.count_pending()
+        if pending_now == 0 and not strategy.runs_without_pending:
             logger.info("No pending experiences — skipping training.")
             return {
                 "status": "skipped",
@@ -128,17 +129,25 @@ async def run_sweep(
         # Scope selection: the default strategy returns None (all pending +
         # trained); another strategy returns an explicit list of experience ids.
         scope_ids = await loop.run_in_executor(None, strategy.select, db, sweep.id)
+        skip_reason = None
         if scope_ids is not None and not scope_ids:
-            logger.info("Scope strategy '%s' selected no experiences — skipping training.",
-                        strategy.name)
+            skip_reason = "empty_scope"
+        elif pending_now == 0:
+            # Only reachable for strategies that run without pending experiences.
+            if scope_ids is None:
+                skip_reason = "no_pending"
+            elif strategy.scope_unchanged(db, scope_ids):
+                skip_reason = "scope_unchanged"
+        if skip_reason is not None:
+            logger.info("Scope strategy '%s': %s — skipping training.", strategy.name, skip_reason)
             # Record the cycle (no trials) so cycle-based policies can count it.
-            sweep.scope_ids = []
+            sweep.scope_ids = list(scope_ids or [])
             sweep.status = "complete"
             sweep.completed_at = _now()
             db.create_sweep(sweep)
             return {
                 "status": "skipped",
-                "reason": "empty_scope",
+                "reason": skip_reason,
                 "new_experiences": total_new,
                 "total_pending": db.count_pending(),
             }

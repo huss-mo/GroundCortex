@@ -7,7 +7,10 @@ adapter (routing + prioritisation). It combines:
   log-likelihood on each experience's held-out validation answer;
 * USAGE - per-chunk retrieval signals read over HTTP from the fast store's
   ``signals.json`` feed (signals-v1), attributed to experiences through a
-  replica of the fast store's search chunker.
+  replica of the fast store's search chunker (each experience inherits the
+  usage of its home chunk, the first chunk that contains it);
+* CHURN - measured locally per fact from GroundCortex's own ingestion
+  history: uid age (maturation) and in-place edits (volatility).
 
 This module is the only place in GroundCortex that knows about the fast store.
 It owns, privately: the shared chunk-identity constants (reference document and
@@ -54,7 +57,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "canonicalize", "chunk_uid", "REFERENCE_DOCUMENT", "chunk_fingerprint",
     "replica_chunks", "replica_fingerprint", "fetch_feed", "attribute_usage",
-    "probe_surprise", "HeuristicPolicy", "ControllerScope", "abstract",
+    "home_chunk_usage", "slot_edit_times", "probe_surprise", "HeuristicPolicy",
+    "ControllerScope", "abstract",
 ]
 
 SCHEMA_VERSION = "signals-v1"
@@ -299,11 +303,11 @@ def fetch_feed(cc: "ControllerConfig", now: datetime | None = None) -> tuple[dic
 
 @dataclass
 class Usage:
-    """Window-level usage inherited by one experience (combined over its chunks)."""
+    """Window-level usage inherited by one experience from its home chunk."""
     retrieval_count: int
     last_accessed_at: str | None
-    source_revision_count: int
-    windows: int  # number of fast-store chunks (in the feed) containing the experience
+    source_revision_count: int   # file-level; recorded as context only, never used for routing
+    windows: int  # replica chunks containing the experience (the first one is its home chunk)
 
 
 def _ws(text: str) -> str:
@@ -337,23 +341,26 @@ def _max_ts(a: str | None, b: str | None) -> str | None:
     return a if pa >= pb else b
 
 
-def combine_usage(records: list[dict]) -> Usage | None:
-    """Combine the usage of every chunk containing an experience.
+def home_chunk_usage(
+    windows: list[tuple[str, str]], needle: str, index: dict[str, dict],
+) -> Usage | None:
+    """Usage of the FIRST replica chunk whose text contains needle.
 
-    retrieval_count = max, last_accessed_at = most recent,
-    source_revision_count = max. Max (not sum) because overlapping windows
-    repeat the same text: one search hit on a window must not count twice.
+    Chunks are in document order. The overlap carry only ever repeats text at
+    the start of later chunks, so the first containing chunk is where the
+    experience appears as new content (its home chunk); later chunks contain it
+    only as carry and are ignored. None when no chunk contains it or the home
+    chunk is not in the feed.
     """
-    if not records:
+    holders = [uid for uid, w in windows if needle in w]
+    if not holders or holders[0] not in index:
         return None
-    last = None
-    for r in records:
-        last = _max_ts(last, r.get("last_accessed_at"))
+    r = index[holders[0]]
     return Usage(
-        retrieval_count=max(r["retrieval_count"] for r in records),
-        last_accessed_at=last,
-        source_revision_count=max(r["source_revision_count"] for r in records),
-        windows=len(records),
+        retrieval_count=r["retrieval_count"],
+        last_accessed_at=r.get("last_accessed_at"),
+        source_revision_count=r["source_revision_count"],
+        windows=len(holders),
     )
 
 
@@ -364,16 +371,16 @@ def attribute_usage(
     config: "GroundCortexConfig",
     count: Callable[[str], int],
 ) -> dict[str, Usage | None]:
-    """Map each experience to the fast-store chunks containing it; inherit their usage.
+    """Map each experience to its home fast-store chunk; inherit that chunk's usage.
 
     For each source, the replica chunker runs over the current source text
     (line endings normalised the way the fast store reads files). An experience
-    belongs to a chunk when its BODY - the split chunk without the prepended
-    heading chain, recovered by re-running GroundCortex's own splitter over the
-    same text - is a substring of the chunk, with both sides canonicalised and
-    whitespace-collapsed. Several overlapping chunks are combined by
-    combine_usage(). No containing chunk, or none present in the feed => None
-    (usage unknown for that experience).
+    is contained in a chunk when its BODY - the split chunk without the
+    prepended heading chain, recovered by re-running GroundCortex's own
+    splitter over the same text - is a substring of the chunk, with both sides
+    canonicalised and whitespace-collapsed. The first containing chunk is used
+    (home_chunk_usage). No containing chunk, or a home chunk missing from the
+    feed => None (usage unknown for that experience).
 
     Everything computed here is local to this call and discarded on return.
     """
@@ -401,8 +408,7 @@ def attribute_usage(
             needle = _ws(body)
             if not needle:
                 continue
-            recs = [index[uid] for uid, w in windows if needle in w and uid in index]
-            out[e.id] = combine_usage(recs)
+            out[e.id] = home_chunk_usage(windows, needle, index)
     return out
 
 
@@ -534,20 +540,23 @@ class HeuristicPolicy:
     def is_exact(text: str) -> bool:
         return any(p.search(text) for p in _EXACT_PATTERNS)
 
-    def features(self, body: str, usage: Usage | None) -> Features:
+    def features(self, body: str, usage: Usage | None, slot_edits: int = 0) -> Features:
+        """slot_edits: in-place replacements of this fact's slot within the
+        volatility window (see slot_edit_times); measured by GroundCortex itself."""
+        cc = self.cc
         f = Features(exact=self.is_exact(body), usage=usage)
+        f.volatile = cc.volatility_min_edits > 0 and slot_edits >= cc.volatility_min_edits
         if usage is not None:
-            f.volatile = usage.source_revision_count > self.cc.volatility_max
-            f.frequent = usage.retrieval_count >= self.cc.min_access_count
+            f.frequent = usage.retrieval_count >= cc.min_access_count
         return f
 
     def route(self, f: Features) -> str:
+        if f.volatile:
+            return "retrieve"         # still being edited: keep it in the fast store
         if f.usage is None:
             # Usage absent: surprise-only mode - every experience stays a weight
             # candidate; exact content is flagged "both" (also keep retrieving it).
             return "both" if f.exact else "weights"
-        if f.volatile:
-            return "retrieve"
         if f.exact:
             return "both" if f.frequent else "retrieve"
         if f.frequent:
@@ -597,6 +606,58 @@ class HeuristicPolicy:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Per-fact churn (volatility), measured from GroundCortex's own snapshots
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _slots(rows: list[dict]) -> list[tuple[tuple[str, int], dict]]:
+    """Slot key per experience of one snapshot: (heading chain, ordinal under it)."""
+    from groundcortex.buffer.db import _legacy_body
+    seen: dict[str, int] = {}
+    out = []
+    for r in rows:
+        raw = r["raw_content"]
+        chain = raw[: len(raw) - len(_legacy_body(raw))].rstrip("\n")
+        n = seen.get(chain, 0)
+        seen[chain] = n + 1
+        out.append(((chain, n), r))
+    return out
+
+
+def slot_edit_times(history: list[dict]) -> dict[str, list[str]]:
+    """In-place replacement times of the slot of each experience in the latest snapshot.
+
+    history: every experience ever ingested from ONE source (any status), in
+    insertion order. Consecutive rows sharing created_at form one ingestion
+    snapshot. A slot is (heading chain, position among experiences with that
+    chain). Between two consecutive snapshots, a slot counts as REPLACED when
+    its chunk_uid changed, the old text is gone from the new snapshot and the
+    new text was not in the old one - so facts that merely shift position
+    (an entry deleted or inserted above them) are not counted as edits.
+    Returns {experience_id: [snapshot created_at of each replacement]} for the
+    latest snapshot's experiences.
+    """
+    snaps: list[tuple[str, list[dict]]] = []
+    for r in history:
+        if not snaps or snaps[-1][0] != r["created_at"]:
+            snaps.append((r["created_at"], []))
+        snaps[-1][1].append(r)
+    if not snaps:
+        return {}
+    events: dict[tuple[str, int], list[str]] = {}
+    prev: dict[tuple[str, int], str] | None = None
+    for ts, rows in snaps:
+        cur = {k: r["chunk_uid"] for k, r in _slots(rows)}
+        if prev is not None:
+            prev_uids, cur_uids = set(prev.values()), set(cur.values())
+            for k, uid in cur.items():
+                old = prev.get(k)
+                if old is not None and old != uid and old not in cur_uids and uid not in prev_uids:
+                    events.setdefault(k, []).append(ts)
+        prev = cur
+    return {r["id"]: list(events.get(k, [])) for k, r in _slots(snaps[-1][1])}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Abstraction hook (no-op by default)
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -620,6 +681,9 @@ class Decision:
     chunk_uid: str | None
     usage: dict | None
     exact: bool
+    uid_age: int        # consolidation cycles since this exact text was first ingested
+    slot_edits: int     # in-place replacements of the fact's slot within the volatility window
+    volatile: bool
     surprise: float | None
     route: str
     mature: bool
@@ -645,6 +709,10 @@ class ControllerScope(ScopeStrategy):
     """Chooses the run's training scope from routing + priority; updates SR state after."""
 
     name = "controller"
+    # Maturation and volatility advance per consolidation cycle, so the
+    # controller runs on every trigger; training is skipped when nothing is
+    # pending and the selected content equals the active adapter's.
+    runs_without_pending = True
 
     def __init__(self, config: "GroundCortexConfig", inference_manager=None, policy=None) -> None:
         self.config = config
@@ -700,6 +768,12 @@ class ControllerScope(ScopeStrategy):
         first_seen = db.first_seen_by_chunk_uid(uids)
         bodies = self._bodies(candidates)
 
+        # per-fact churn: uid age (cycles) and slot edits within the window
+        edit_times: dict[str, list[str]] = {}
+        for source in sorted({e.source for e in candidates}):
+            edit_times.update(slot_edit_times(db.get_source_history(source)))
+        window_start = db.nth_latest_cycle_start(self.cc.volatility_window)
+
         known = [s for s in surprise.values() if s is not None]
         surprise_fill = sum(known) / len(known) if known else 0.0
 
@@ -711,12 +785,13 @@ class ControllerScope(ScopeStrategy):
                 carry = {k: state.get(k) for k in
                          ("consolidation_strength", "last_consolidated_at", "next_review_at")}
             u = usage.get(e.id)
-            f = self.policy.features(bodies.get(e.id, e.raw_content), u)
+            uid_age = db.count_cycles_since(first_seen.get(e.chunk_uid or "", e.created_at))
+            edits = sum(1 for ts in edit_times.get(e.id, []) if ts > window_start)
+            f = self.policy.features(bodies.get(e.id, e.raw_content), u, edits)
             route = self.policy.route(f)                                    # (c)
             mature = True
             if route in ("weights", "both") and self.cc.maturation_cycles > 0:   # (d)
-                seen = first_seen.get(e.chunk_uid or "", e.created_at)
-                mature = db.count_cycles_since(seen) >= self.cc.maturation_cycles
+                mature = uid_age >= self.cc.maturation_cycles
             importance = self.policy.importance(u, now)
             risk = self.policy.forgetting_risk(state, evals.get(e.chunk_uid or "", []), now)
             s = surprise.get(e.id)
@@ -724,6 +799,7 @@ class ControllerScope(ScopeStrategy):
             decisions[e.id] = Decision(
                 experience_id=e.id, chunk_uid=e.chunk_uid,
                 usage=asdict(u) if u is not None else None, exact=f.exact,
+                uid_age=uid_age, slot_edits=edits, volatile=f.volatile,
                 surprise=s, route=route, mature=mature, importance=importance,
                 forgetting_risk=risk, priority=prio,
             )
@@ -765,6 +841,16 @@ class ControllerScope(ScopeStrategy):
             "present" if report.feed.get("usable") else "absent",
         )
         return selected
+
+    def scope_unchanged(self, db: "Database", scope_ids: list[str]) -> bool:
+        """True when the selection holds exactly the texts (chunk_uids) of the active adapter."""
+        active = db.get_active_run()
+        if active is None:
+            return False
+        trained = {e.chunk_uid for e in db.get_experiences(active.experience_ids)}
+        chosen = {e.chunk_uid for e in db.get_experiences(scope_ids)}
+        return (len(active.experience_ids) == len(trained)
+                and len(scope_ids) == len(chosen) and trained == chosen)
 
     def _bodies(self, candidates: list[Experience]) -> dict[str, str]:
         """Experience body (without heading chain) for the exactness heuristic."""
