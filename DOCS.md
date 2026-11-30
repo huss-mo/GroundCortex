@@ -28,6 +28,21 @@ For a project overview and quick start, see [README.md](README.md).
     - [Regularization](#regularization)
     - [Example Generation](#example-generation)
     - [Training Hyperparameters](#training-hyperparameters)
+  - [Consolidation Controller](#consolidation-controller)
+    - [Enabling the Controller](#enabling-the-controller)
+    - [What a Controlled Run Does](#what-a-controlled-run-does)
+    - [Usage Feed Contract](#usage-feed-contract)
+    - [Chunk Identity and Fingerprint](#chunk-identity-and-fingerprint)
+    - [Replica Chunker](#replica-chunker)
+    - [Usage Attribution](#usage-attribution)
+    - [Surprise Probe](#surprise-probe)
+    - [Routing](#routing)
+    - [Maturation](#maturation)
+    - [Prioritization and Spaced Repetition](#prioritization-and-spaced-repetition)
+    - [Training Scope and De-consolidation](#training-scope-and-de-consolidation)
+    - [Control Metadata](#control-metadata)
+    - [Abstraction Hook](#abstraction-hook)
+    - [Limitations](#limitations)
   - [Cron Scheduler](#cron-scheduler)
   - [MCP Server](#mcp-server)
     - [Client Configuration](#client-configuration)
@@ -380,6 +395,8 @@ This means every LoRA adapter is trained on the complete current knowledge state
 
 Each `trained` experience contributes its full set of training examples to every run - the same examples it was first trained on (see [Example Generation](#example-generation)) - so knowledge from earlier runs is trained exactly as strongly as new knowledge. Held-out validation probes are never part of the training set.
 
+The scope is chosen by a *scope strategy* (`groundcortex/pipeline/scope.py`). The default strategy is the rule above. When the [Consolidation Controller](#consolidation-controller) is enabled, it supplies an explicit subset of experience ids instead; see [Training Scope and De-consolidation](#training-scope-and-de-consolidation).
+
 **Early exit:** if there are no `pending` experiences (all sources unchanged since the last run), consolidation exits immediately without training. A `skipped` status is returned and no training run record is created.
 
 ### Regularization
@@ -458,6 +475,25 @@ A `no-pass` adapter can still be loaded manually with `--switch <version> --forc
 `switch_adapter(version_id, force=True)` (MCP). Set `EVAL_ENABLED=false` to skip evaluation
 entirely and treat all trained adapters as `complete`.
 
+**Per-experience eval log**
+
+Besides the aggregate `recall_pct` / `sanity_pct` (unchanged), every recall probe of the
+adapter that is registered for a run is logged to the `experience_evals` table:
+
+| Column | Meaning |
+|---|---|
+| `run_id` | `training_runs.id` of the adapter that was evaluated |
+| `experience_id` | Experience the probe belongs to |
+| `probe_variant` | Variant of the probe example (`validation`) |
+| `passed` | Verdict of the 3-tier judge (0/1) |
+| `score` | Graded recall: `1.0` for a verbatim match, else the fraction of the expected answer's content words found in the response |
+| `ts` | ISO 8601 UTC time the row was written |
+
+In a multi-trial sweep only the winning trial's probes are logged. Probes are sampled (up to
+`EVAL_MAX_PROBES`), so an experience is not necessarily probed on every run. Joined over
+runs through the experience's `chunk_uid` (see [Control Metadata](#control-metadata)),
+the rows give per-fact forgetting curves. Nothing is logged when `EVAL_ENABLED=false`.
+
 ### Training Hyperparameters
 
 The hyperparameters below are the values validated by `examples/hypothesis.py`. They are exposed as config options but their defaults should not be changed without re-running the validation experiment.
@@ -510,6 +546,264 @@ groundcortex --clean
 ```
 
 Removes orphaned adapter directories and marks stuck DB records as failed. The server **must be stopped** before running `--clean`. This is useful after a crash or interrupted sweep leaves partial state on disk.
+
+---
+
+## Consolidation Controller
+
+The consolidation controller decides, on every consolidation run, **which experiences are trained into the new adapter**. It routes each experience (into the weights, to retrieval, to both, or nowhere) and prioritizes the weight candidates under a budget. It combines two signals:
+
+- **Surprise** - computed locally: how poorly the model currently being served predicts the experience's held-out validation answer.
+- **Usage** - how often the fast store's search actually retrieves the text, read over HTTP from a usage feed (`signals.json`, schema `signals-v1`) such as the one [GroundMemory](https://github.com/huss-mo/GroundMemory) publishes.
+
+In a complementary-learning-systems setup, GroundCortex is the slow store (weights) and the retrieval memory is the fast store. The controller is the only part of GroundCortex that knows about the fast store: everything it needs (feed client, chunk-identity constants, replica chunker, attribution, policy) lives in one module, `groundcortex/controller.py`. The two systems may run on different machines; the only channel between them is HTTP.
+
+### Enabling the Controller
+
+The controller is **off by default**. While `GROUNDCORTEX_CONTROLLER__ENABLED=false`, the module is never imported, no feed is fetched, nothing is routed or prioritized, and consolidation trains on all `pending` + `trained` experiences exactly as described in [Training Scope](#training-scope). All other `GROUNDCORTEX_CONTROLLER__*` settings are inert.
+
+```env
+GROUNDCORTEX_CONTROLLER__ENABLED=true
+GROUNDCORTEX_CONTROLLER__FEED_BASE_URL=http://192.168.1.50:4292
+GROUNDCORTEX_CONTROLLER__FEED_TOKEN=your-file-server-token
+GROUNDCORTEX_CONTROLLER__FEED_WORKSPACE=default
+```
+
+The controller settings form their own group: every variable starts with `GROUNDCORTEX_CONTROLLER__` (double underscore), while all other settings remain flat `GROUNDCORTEX_*` variables.
+
+| Variable | Description | Default |
+|---|---|---|
+| `GROUNDCORTEX_CONTROLLER__ENABLED` | Turn the controller on. | `false` |
+| `GROUNDCORTEX_CONTROLLER__FEED_BASE_URL` | Base URL of the fast store's file server. The feed is read from `<FEED_BASE_URL>/<FEED_WORKSPACE>/signals.json`. Empty = no usage (surprise only). | *(empty)* |
+| `GROUNDCORTEX_CONTROLLER__FEED_TOKEN` | Bearer token sent with the feed request (`Authorization: Bearer ...`). | *(empty)* |
+| `GROUNDCORTEX_CONTROLLER__FEED_WORKSPACE` | Workspace name in the feed URL; the feed's `workspace` field must match it. | `default` |
+| `GROUNDCORTEX_CONTROLLER__FEED_TIMEOUT` | HTTP timeout for the feed request, seconds. | `10` |
+| `GROUNDCORTEX_CONTROLLER__FEED_MAX_AGE` | A feed whose `generated_at` is older than this many seconds is treated as absent. | `86400` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_TOKENS` | Replica chunker: maximum tokens per chunk. Must equal the fast store's setting. | `400` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_OVERLAP` | Replica chunker: overlap tokens carried into the next chunk. Must equal the fast store's setting. | `80` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_TOKENIZER` | Replica tokenizer: `len4` (`max(1, len(s) // 4)`) or `tiktoken` (cl100k_base; needs the optional `tiktoken` package, which GroundCortex does not install). Must match the fast store's tokenizer. | `len4` |
+| `GROUNDCORTEX_CONTROLLER__ALPHA_SURPRISE` | Weight of surprise in the priority. | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__BETA_IMPORTANCE` | Weight of usage importance in the priority. | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__GAMMA_FORGETTING` | Weight of forgetting risk in the priority. | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__BUDGET_K` | Maximum number of weight candidates selected by priority per run (rehearsal items come on top). | `50` |
+| `GROUNDCORTEX_CONTROLLER__MATURATION_CYCLES` | Consolidation cycles an experience's text must have existed before it may enter the weights. `0` disables the gate. | `1` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MAX` | An experience whose source revision count exceeds this is volatile (routed to retrieval). | `20` |
+| `GROUNDCORTEX_CONTROLLER__MIN_ACCESS_COUNT` | Retrieval count at which an experience counts as frequently used. | `2` |
+| `GROUNDCORTEX_CONTROLLER__SR_INITIAL_INTERVAL` | Spaced repetition: first review interval, days. | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__SR_EASE` | Spaced repetition: interval growth factor per successful consolidation. | `2.5` |
+| `GROUNDCORTEX_CONTROLLER__SR_MAX_INTERVAL` | Spaced repetition: longest review interval, days. | `30.0` |
+
+The training hyperparameters are not affected by the controller.
+
+### What a Controlled Run Does
+
+The controller plugs into the run at a single point - after ingestion, before the training dataset is built. Ingestion, the early exit when nothing is pending, example generation, training, the quality gate and the hot-swap are unchanged. For each run:
+
+1. **Feed.** Fetch the usage feed and apply the [fingerprint gate](#chunk-identity-and-fingerprint). Any problem means *usage absent*.
+2. **Attribution** (only when usage is present). Re-read each source, rebuild the fast store's chunks in memory with the [replica chunker](#replica-chunker), and give every experience the usage of the chunks that contain it ([Usage Attribution](#usage-attribution)).
+3. **Surprise.** Score every current experience with the [surprise probe](#surprise-probe).
+4. **Routing.** Route each experience to `weights`, `retrieve`, `both` or `discard` ([Routing](#routing)).
+5. **Maturation.** Hold back weight candidates whose text is too new ([Maturation](#maturation)).
+6. **Prioritization.** Rank the weight candidates, take the top `BUDGET_K` and add the spaced-repetition rehearsal set ([Prioritization and Spaced Repetition](#prioritization-and-spaced-repetition)).
+7. **Scope.** Hand the selected ids to the training run, which trains on exactly those experiences plus the standard regularization examples.
+8. **After the run.** When the new adapter passes the quality gate and is activated, update each trained experience's consolidation strength and review schedule.
+
+Each decision is logged (`Controller decision {...}` lines, one JSON object per experience) and the routes, scores and schedules are stored in `experience_control` ([Control Metadata](#control-metadata)).
+
+A missing, unreachable, stale or mismatched feed never blocks or fails a run: the run continues on surprise alone. Any unexpected controller error is logged and the run falls back to the default scope (all `pending` + `trained`). If the controller selects nothing, the run records the cycle and returns `status="skipped"`, `reason="empty_scope"` without training; the pending experiences stay pending and are reconsidered on the next run.
+
+### Usage Feed Contract
+
+The feed is a JSON document served at `<FEED_BASE_URL>/<FEED_WORKSPACE>/signals.json`:
+
+```json
+{
+  "schema_version": "signals-v1",
+  "chunk_fingerprint": "7a142656ad3da7a25fa424b7202dc2c82edb4f760e2cd11687835e14ce8a252c",
+  "generated_at": "2026-01-31T09:15:02Z",
+  "workspace": "default",
+  "chunks": [
+    {
+      "chunk_uid": "8cc1e32434d2363279dc5c3a7fd9e8e70b0b6bcacd4042b3edbe1da1413c8d69",
+      "source": "default/MEMORY.md",
+      "created_at": "2026-01-30T17:02:41Z",
+      "retrieval_count": 3,
+      "last_accessed_at": "2026-01-31T08:55:10Z",
+      "source_revision_count": 2
+    }
+  ]
+}
+```
+
+One record per search chunk of the fast store: `chunk_uid` identifies the chunk's text, `retrieval_count` counts search responses that returned it, `last_accessed_at` is the latest such response (or `null`), and `source_revision_count` counts content changes of its source file.
+
+The feed is used only when all of the following hold; otherwise usage is treated as absent for the whole run:
+
+- the request succeeds within `FEED_TIMEOUT` with HTTP 200 (a 401, 404, timeout or connection error means absent);
+- the body is valid JSON with `schema_version = "signals-v1"` and well-formed chunk records;
+- `workspace` equals `FEED_WORKSPACE`;
+- `generated_at` is no older than `FEED_MAX_AGE`;
+- the replica tokenizer can be loaded, and the feed's `chunk_fingerprint` equals the replica's fingerprint.
+
+The controller only reads the feed; it never writes to the fast store.
+
+### Chunk Identity and Fingerprint
+
+These definitions are a contract shared with the fast store; both sides must produce byte-identical results.
+
+**Canonicalization** - exactly two steps, nothing else (no stripping, whitespace collapsing or case folding):
+
+```python
+def canonicalize(t):
+    t = t.replace("\r\n", "\n").replace("\r", "\n")   # line endings
+    t = unicodedata.normalize("NFC", t)               # Unicode form
+    return t
+
+chunk_uid = hashlib.sha256(canonicalize(body).encode("utf-8")).hexdigest()
+```
+
+`canonicalize` and `chunk_uid` live in `groundcortex/identity.py`; ingestion also uses them for each experience's own identity ([Control Metadata](#control-metadata)).
+
+**Reference document** - built in code (in `groundcortex/controller.py`), never pasted, because it contains one deliberate CRLF and the same accented letter in composed (U+00E9) and decomposed (U+0065 U+0301) form. It ends with a 22-line token-calibration section (`000 001 ... 009` to `210 ... 219`) on which the two tokenizers disagree. It is 1275 code points / 1277 UTF-8 bytes, SHA-256 `241daa808db445f08974976f3653a5583ac62f48102797306cf1aa8e45b0005e`.
+
+**Fingerprint** - computed from chunker *output*, so it changes whenever the algorithm, its parameters or the tokenizer change the chunks:
+
+```python
+uids = [chunk_uid(c) for c in replica_chunks(REFERENCE_DOCUMENT, tokens, overlap, count)]
+chunk_fingerprint = hashlib.sha256(json.dumps(uids, separators=(",", ":")).encode("utf-8")).hexdigest()
+```
+
+Values for the default parameters (`CHUNK_TOKENS=400`, `CHUNK_OVERLAP=80`):
+
+| `CHUNK_TOKENIZER` | Chunks | `chunk_fingerprint` |
+|---|---|---|
+| `len4` | 5 | `7a142656ad3da7a25fa424b7202dc2c82edb4f760e2cd11687835e14ce8a252c` |
+| `tiktoken` (cl100k_base) | 6 | `3fae38d07dc09d860a92e70803e9f3ca3407670ff928270269f2665587a78f36` |
+
+GroundMemory's Docker image counts tokens with `len4` (it has no `tiktoken`); a `pip install "groundmemory[local]"` uses cl100k_base. Set `CHUNK_TOKENIZER` to match, and `CHUNK_TOKENS` / `CHUNK_OVERLAP` to the fast store's chunking settings.
+
+### Replica Chunker
+
+The controller carries a replica of the fast store's search chunker (GroundMemory's "GM-Chunk Spec"), so that it can rebuild the exact chunks the feed reports on:
+
+1. Split the text into lines, keeping line terminators (`str.splitlines(keepends=True)`). Token counts are taken per line, terminator included.
+2. A line starting with `#` is a heading. Before a heading, a non-empty buffer is flushed.
+3. Before a non-heading line that would push the buffer past `CHUNK_TOKENS`, the buffer is flushed.
+4. A flush emits `"".join(buffer).strip()` (if non-empty), then keeps the buffer's trailing lines that fit within `CHUNK_OVERLAP` tokens (walking backwards, stopping at the first line that does not fit) as the start of the next chunk.
+5. A single line longer than `CHUNK_TOKENS` flushes the buffer without carry and is cut into slices of `CHUNK_TOKENS * 4` characters, stepping by `(CHUNK_TOKENS - CHUNK_OVERLAP) * 4`; each slice (stripped) is its own chunk.
+6. The remaining buffer is flushed at the end.
+
+Source text is chunked after normalizing `\r\n` and `\r` to `\n`, as the fast store reads its files with universal newlines.
+
+**Convergence.** Correctness is established by the fingerprint, not by reading code: the replica's fingerprint over the reference document must equal the feed's `chunk_fingerprint`. Until it does, the controller treats usage as absent and runs on surprise only, which is a valid operating mode. When the fast store changes its chunker, parameters or tokenizer, its fingerprint changes and the gate closes until the replica settings are aligned again.
+
+### Usage Attribution
+
+The fast store reports usage per search chunk (hundreds of tokens); GroundCortex trains on smaller *experiences* (heading → paragraph → ~50-word windows, with the heading chain prepended). Attribution maps each experience to the chunk(s) containing it:
+
+- For each source, the controller re-reads the current text and checks that its SHA-256 equals the hash stored at ingestion; a source that changed since ingestion (or cannot be read) gets no usage this run.
+- The experience's **body** is recovered by re-running GroundCortex's own splitter over the same text: the split chunk *without* the prepended heading chain. Word windows are space-joined, so both the body and each replica chunk are canonicalized and whitespace-collapsed before a substring test.
+- An experience contained in several chunks (the overlap carry repeats text in the next chunk, and often in the one after) combines them: `retrieval_count` = **max**, `last_accessed_at` = most recent, `source_revision_count` = max. Max, not sum, because overlapping windows repeat the same text. Duplicate feed records for the same `chunk_uid` (identical text in two files) are combined the same way.
+- An experience contained in no chunk, or only in chunks absent from the feed, has *unknown* usage and is routed as in surprise-only mode.
+
+**Usage is window-granular.** All experiences in one chunk share its usage, and because of the overlap carry an experience also inherits retrievals of the next chunks that repeat it. With short entries (for example GroundMemory's `MEMORY.md`, one timestamped heading per fact) an 80-token carry spans several entries, so a fact can inherit hits caused by its neighbours. Experiences within a window are distinguished by surprise and exactness, not by usage.
+
+**Ephemeral.** Replica chunks and the experience → chunk mapping are rebuilt in memory on every run and discarded afterwards. They are never written to the database: they are a pure function of the current source text and the replica settings, and any stored copy would go stale when the source changes. Only the resulting decisions persist.
+
+### Surprise Probe
+
+Surprise is the served model's **mean per-token negative log-likelihood (nats)** of an experience's held-out validation answer, given its validation question. The served model is the active adapter, or the base model when none is active. The probe is an internal function (no HTTP or MCP endpoint); it runs forward passes only and never trains.
+
+- The question is wrapped in the chat template exactly as for generation (thinking off); only the answer tokens are scored.
+- The validation pair is the one the quality gate uses (`training_examples`, `variant="validation"`). Experiences without one get it generated by the base model first and saved, so the curriculum reuses it.
+- Both inference backends implement it (`answer_nll` on the PEFT and MLX inference managers). When no model is loaded, the backend lacks the method or scoring fails, surprise is `NULL` (unknown). In the priority, an unknown surprise is replaced by the mean of the known surprises of the run (0 if none is known).
+- High surprise means the served model does not yet know the experience.
+
+### Routing
+
+Each experience is scored on three features:
+
+- **Exactness** - the body contains digits, codes (`AB-12`), quoted or back-ticked strings, URLs or e-mail addresses.
+- **Volatility** - `source_revision_count > VOLATILITY_MAX`.
+- **Frequency** - `retrieval_count >= MIN_ACCESS_COUNT`.
+
+| Condition (first match) | Route |
+|---|---|
+| Usage unknown, exact | `both` |
+| Usage unknown, not exact | `weights` |
+| Volatile | `retrieve` |
+| Exact and frequent | `both` |
+| Exact | `retrieve` |
+| Frequent | `weights` |
+| Never retrieved (`retrieval_count = 0`) | `discard` |
+| Otherwise | `retrieve` |
+
+`weights` and `both` are weight candidates. `retrieve` leaves the knowledge to the fast store; `discard` marks never-used one-offs. Neither is trained. With usage unknown, every experience stays a weight candidate and selection runs on surprise alone.
+
+The policy is a class (`HeuristicPolicy`) with `route`, `importance` and `priority` methods and its thresholds and weights come from config, so a learned policy can replace it by implementing the same methods.
+
+### Maturation
+
+A weight candidate may only enter the weights once its text has existed for `MATURATION_CYCLES` consolidation cycles: the number of consolidation runs started since the experience's `chunk_uid` was first ingested must be at least `MATURATION_CYCLES`. A revised fact has new text and therefore a new `chunk_uid`, so it waits again. Maturation is measured per fact rather than per file because many sources (an append-only `MEMORY.md`, for example) change with every new entry. A cycle is any run that reaches scope selection, including one that selects nothing.
+
+### Prioritization and Spaced Repetition
+
+```
+priority = ALPHA_SURPRISE · surprise + BETA_IMPORTANCE · importance + GAMMA_FORGETTING · forgetting_risk
+```
+
+- **importance** = `ln(1 + retrieval_count)`, halved for every 30 days since `last_accessed_at`; `0` when usage is unknown.
+- **forgetting_risk** = `1 - pass_rate · exp(-t / interval)`, where `t` is the number of days since the experience was last consolidated, `interval` its current review interval, and `pass_rate` the share of its last 3 recall probes that passed (`1` without probes). `0` for an experience that was never consolidated.
+
+Selection = the top `BUDGET_K` mature weight candidates by priority, **plus** the rehearsal set: every mature weight candidate that has been consolidated before and whose `next_review_at` is due, whatever its rank.
+
+After a run whose adapter passes the quality gate and is activated, each trained experience gets an SM-2 style update:
+
+- no failed recall probe this run: `consolidation_strength += 1`; a failed probe: `consolidation_strength = 0`;
+- `interval = min(SR_MAX_INTERVAL, SR_INITIAL_INTERVAL · SR_EASE^(strength - 1))` days (`SR_INITIAL_INTERVAL` at strength 0);
+- `last_consolidated_at = now`, `next_review_at = now + interval`.
+
+A `no-pass` adapter is not served, so it changes nothing. The controller only runs when consolidation runs, which still requires new `pending` experiences; a due review does not trigger a run by itself.
+
+### Training Scope and De-consolidation
+
+With the controller enabled, the run trains on the selected experiences plus the standard regularization examples. Everything else in the pipeline is unchanged:
+
+- Training examples are still generated and cached for **every** pending experience, selected or not, and every current experience still gets a validation example; all pending experiences become `trained` (processed) after the run. Disabling the controller later therefore finds a complete example cache.
+- A selected experience that was trained before reuses all training examples of its most recent run (never its validation probe).
+- The run's lineage (`training_runs.experience_ids`) lists exactly the selected experiences, and the selection is stored on the sweep (`sweeps.scope_ids`), so a resumed sweep trains on the same scope. The quality gate probes only the selected experiences.
+
+**De-consolidation is intended.** Every adapter trains from the base model on its scope, so an experience that is not selected is simply absent from the new adapter. Routing an experience to `retrieve` or `discard`, or letting it fall outside the budget, removes it from the weights on the next run.
+
+### Control Metadata
+
+**`experiences.chunk_uid`** - each experience stores `chunk_uid` of its body: the split chunk *without* the prepended heading chain, canonicalized (line endings, NFC). The same fact therefore keeps the same identity when its file is re-ingested (and receives a new experience id), and when the file's line endings or Unicode form change; a changed heading does not change it. Existing rows are backfilled on startup by stripping the leading heading-chain lines from `raw_content`. It is the only stable per-experience identity stored.
+
+**`experience_control`** - one row per experience id, written by the controller:
+
+| Column | Meaning |
+|---|---|
+| `route` | `weights`, `retrieve`, `both` or `discard` (latest decision) |
+| `importance` | Latest importance computed from known usage (default `0`) |
+| `surprise` | Latest surprise in nats per token, `NULL` when unknown |
+| `consolidation_strength` | SM-2 repetition strength (default `0`) |
+| `last_consolidated_at` | ISO 8601 UTC time the experience was last trained into an activated adapter |
+| `next_review_at` | ISO 8601 UTC time its next rehearsal is due |
+
+When a re-ingested experience has no row yet, it inherits `consolidation_strength`, `last_consolidated_at` and `next_review_at` from the most recent row of any experience with the same `chunk_uid`. Recall history (`experience_evals`) is joined the same way.
+
+All schema changes (`chunk_uid`, `experience_control`, `experience_evals`, `sweeps.scope_ids`) are idempotent migrations applied on startup; they add columns and tables only and keep all data.
+
+### Abstraction Hook
+
+Consolidation trains on experiences verbatim, expanded into the usual Q&A variants. `controller.abstract(experiences) -> experiences` is called on the selected experiences before they are handed to training; it returns its input unchanged. It is the place for future gist or schema extraction.
+
+### Limitations
+
+- Usage is window-granular and the overlap carry lets a fact inherit its neighbours' retrievals ([Usage Attribution](#usage-attribution)).
+- `source_revision_count` is per file. For an append-only file it grows with every new entry, so `VOLATILITY_MAX` must be set relative to how often the file is appended to.
+- An experience whose body crosses a fast-store chunk boundary (for example a paragraph split between two chunks) matches no chunk and has unknown usage.
+- A due review only takes effect on the next consolidation run; runs still require new pending experiences.
 
 ---
 
@@ -916,14 +1210,19 @@ Field validators handle comma-separated list parsing for `source_paths`, `remote
 
 #### `buffer/db.py` - Database
 
-`Database` wraps a SQLite file with four tables:
+`Database` wraps a SQLite file with these tables:
 
 | Table | Purpose |
 |---|---|
 | `source_files` | Tracks each source by path/URL with SHA-256 hash and last-seen timestamp |
-| `experiences` | One row per parsed section per ingestion snapshot; status: `pending` / `trained` / `superseded` |
+| `experiences` | One row per parsed section per ingestion snapshot; status: `pending` / `trained` / `superseded`; `chunk_uid` = text identity of the section body |
 | `training_runs` | One row per LoRA adapter; records version, trigger, hyperparams, metrics, status, model_name (base model the adapter was trained on), and which adapter is active |
 | `training_examples` | Every Q&A example used by a run, linked to its experience and run: the training rows of each run (reused rows are re-saved under the new run's id) and each experience's held-out validation probe (`variant = "validation"`) |
+| `sweeps` / `sweep_runs` | One row per consolidation run's hyperparameter sweep and per trial; `sweeps.scope_ids` holds an explicit training scope (`NULL` = default scope) |
+| `experience_evals` | One row per recall probe of each registered adapter (see [Quality Gate](#quality-gate)) |
+| `experience_control` | Controller decisions per experience (see [Control Metadata](#control-metadata)) |
+
+Schema changes are applied as idempotent migrations on startup.
 
 Version numbers are auto-incremented (`v1`, `v2`, …) based on `COUNT(*)` from `training_runs`.
 
@@ -945,6 +1244,20 @@ Pydantic models shared across the pipeline: `Experience`, `TrainingExample`, `Tr
 4. Generate a held-out validation probe for each experience in scope that does not have one yet. Probes are returned separately and never added to the `Dataset`.
 5. Return the assembled `Dataset`, the training rows (stamped with the current run's id) and the new probes; the caller saves both to `training_examples`.
 
+`build(run_id, train_ids=...)` with an explicit list of experience ids (from a scope strategy) keeps the same bookkeeping but puts only those experiences' examples (plus regularization) in the dataset - see [Training Scope and De-consolidation](#training-scope-and-de-consolidation).
+
+#### `pipeline/scope.py` - Training Scope Strategies
+
+`ScopeStrategy.select(db, run_id)` returns the experience ids a run trains on, or `None` for the default scope (all `pending` + `trained`). `SubsetScope(ids)` trains on a fixed list. `after_run()` is called once the run's adapter is registered.
+
+#### `controller.py` - Consolidation Controller
+
+Imported only when `GROUNDCORTEX_CONTROLLER__ENABLED=true`. Holds the chunk-identity reference document and fingerprint, the replica chunker, the feed client and fingerprint gate, usage attribution, the surprise probe, the routing / priority policy, the abstraction hook and `ControllerScope`, the scope strategy that `run_consolidation` passes to the run. See [Consolidation Controller](#consolidation-controller).
+
+#### `identity.py` - Text Identity
+
+`canonicalize()` and `chunk_uid()`: line-ending and Unicode normalization followed by SHA-256. Used for each experience's `chunk_uid` and by the controller.
+
 #### `training/trainer.py` - LoRA Trainer
 
 `LoRATrainer` wraps TRL's `SFTTrainer` with the configuration and patches validated by `examples/hypothesis.py`:
@@ -961,13 +1274,14 @@ Pydantic models shared across the pipeline: `Experience`, `TrainingExample`, `Tr
 
 1. Runs all ingestion adapters.
 2. Checks `count_pending()` - returns `"skipped"` if zero.
-3. Builds the training dataset via `CurriculumManager`, passing `inference_manager.generate_base` as the example generation function.
-4. If `offload_during_training=true`: calls `inference_manager.offload()` to release the model from memory before training starts.
-5. Trains via `LoRATrainer` (which loads its own copy of the base model).
-6. If `offload_during_training=true`: calls `inference_manager.load_base()` to reload the model after training.
-7. Marks all pending experiences as `trained`; saves the training run record.
-8. Hot-swaps the new adapter in `InferenceManager`.
-9. Returns a status dict.
+3. Asks the scope strategy for the training scope: the default (all `pending` + `trained`), or the [Consolidation Controller](#consolidation-controller) when `GROUNDCORTEX_CONTROLLER__ENABLED=true`. This is the only point where the controller is plugged in; when it is disabled it is not imported.
+4. Builds the training dataset via `CurriculumManager`, passing `inference_manager.generate_base` as the example generation function.
+5. If `offload_during_training=true`: calls `inference_manager.offload()` to release the model from memory before training starts.
+6. Trains via `LoRATrainer` (which loads its own copy of the base model).
+7. If `offload_during_training=true`: calls `inference_manager.load_base()` to reload the model after training.
+8. Marks all pending experiences as `trained`; saves the training run record.
+9. Hot-swaps the new adapter in `InferenceManager`.
+10. Returns a status dict.
 
 If training raises an exception, the run is marked `"failed"`. If the model was offloaded, it is reloaded and the previously active adapter is restored.
 
@@ -980,6 +1294,7 @@ If training raises an exception, the run is marked `"failed"`. If the model was 
 - `set_active(version_id)` - calls `model.set_adapter()` to activate a loaded adapter.
 - `generate(messages, max_new_tokens)` - applies the chat template and runs `model.generate()` using the active adapter (or base model if no adapter is loaded).
 - `generate_base(messages, max_new_tokens)` - same as `generate` but always uses the raw base model weights, bypassing any active LoRA adapter. Used during training example generation to prevent circular reinforcement.
+- `answer_nll(question, answer)` - mean per-token negative log-likelihood of `answer` given `question` under the served model (one forward pass, no training). Used by the controller's [surprise probe](#surprise-probe); `MLXInferenceManager` implements it too.
 - `offload()` - releases all model references from device memory and sets `is_training=True`. Called before `LoRATrainer` loads its own copy of the base model, keeping peak memory at 1× base model.
 - `is_training` / `is_ready` properties - queried by the inference server and MCP server to return appropriate 503 responses.
 
@@ -1188,6 +1503,34 @@ Controls how source file content is split into experiences. The splitter runs th
 | Variable | Description | Default |
 |---|---|---|
 | `GROUNDCORTEX_LOG_REQUESTS` | When `true`, appends all inference requests and responses to `data/inference.log`, and all MCP tool calls and results to `data/mcp.log`. Each entry is one JSON line prefixed with a timestamp. Useful for debugging what clients are sending. | `false` |
+
+**Consolidation Controller**
+
+The `GROUNDCORTEX_CONTROLLER__*` group (double underscore) configures the controller. It is off by default and every other setting in the group is inert until `GROUNDCORTEX_CONTROLLER__ENABLED=true`.
+
+| Variable | Default |
+|---|---|
+| `GROUNDCORTEX_CONTROLLER__ENABLED` | `false` |
+| `GROUNDCORTEX_CONTROLLER__FEED_BASE_URL` | *(empty)* |
+| `GROUNDCORTEX_CONTROLLER__FEED_TOKEN` | *(empty)* |
+| `GROUNDCORTEX_CONTROLLER__FEED_WORKSPACE` | `default` |
+| `GROUNDCORTEX_CONTROLLER__FEED_TIMEOUT` | `10` |
+| `GROUNDCORTEX_CONTROLLER__FEED_MAX_AGE` | `86400` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_TOKENS` | `400` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_OVERLAP` | `80` |
+| `GROUNDCORTEX_CONTROLLER__CHUNK_TOKENIZER` | `len4` |
+| `GROUNDCORTEX_CONTROLLER__ALPHA_SURPRISE` | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__BETA_IMPORTANCE` | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__GAMMA_FORGETTING` | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__BUDGET_K` | `50` |
+| `GROUNDCORTEX_CONTROLLER__MATURATION_CYCLES` | `1` |
+| `GROUNDCORTEX_CONTROLLER__VOLATILITY_MAX` | `20` |
+| `GROUNDCORTEX_CONTROLLER__MIN_ACCESS_COUNT` | `2` |
+| `GROUNDCORTEX_CONTROLLER__SR_INITIAL_INTERVAL` | `1.0` |
+| `GROUNDCORTEX_CONTROLLER__SR_EASE` | `2.5` |
+| `GROUNDCORTEX_CONTROLLER__SR_MAX_INTERVAL` | `30.0` |
+
+Descriptions are in [Enabling the Controller](#enabling-the-controller).
 
 **Configuration priority (highest wins):**
 
