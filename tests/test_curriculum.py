@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from groundcortex.pipeline.curriculum import CurriculumManager
-from groundcortex.pipeline.models import Experience, TrainingExample, TrainingRun
+from groundcortex.pipeline.models import Experience, Sweep, TrainingExample, TrainingRun
 
 _REG_COUNT = 19  # number of pairs in static/regularization.json
 
@@ -177,3 +177,126 @@ class TestCurriculumManager:
         # The stamped row has a new uuid - not the original row's id
         original_cached = db.get_cached_examples([exp.id])
         assert non_reg[0].id != original_cached[0].id
+
+
+# ---------------------------------------------------------------------------
+# Regression: default-scope rebuild of already-trained experiences
+# ---------------------------------------------------------------------------
+
+def _consolidate(db, created_at: str | None = None):
+    """Simulate one consolidation run the way sweep.run_sweep persists it.
+
+    Builds the dataset under a new sweep id, saves the training rows, then the
+    new validation rows, then marks the pending experiences trained.
+    """
+    sweep = Sweep(param_grid=[{}], total=1)
+    if created_at is not None:
+        sweep.created_at = created_at
+    db.create_sweep(sweep)
+    dataset, all_rows, val_rows = CurriculumManager(db).build(sweep.id)
+    pending_ids = [e.id for e in db.get_training_scope() if e.status == "pending"]
+    db.save_training_examples(all_rows)
+    if val_rows:
+        db.save_training_examples(val_rows)
+    db.mark_trained(pending_ids, sweep.id)
+    return dataset, all_rows
+
+
+def _experience_messages(rows, exp_id):
+    return [r.messages for r in rows if r.experience_id == exp_id]
+
+
+class TestTrainedExperienceRebuild:
+    def test_second_run_includes_all_training_variants_of_trained_experience(self, db):
+        old = _add_exp(db, "Old fact about the warehouse.")
+        _, first_rows = _consolidate(db)
+        first_old = _experience_messages(first_rows, old.id)
+        assert len(first_old) == 5
+
+        new = _add_exp(db, "New fact about the office.")
+        dataset, second_rows = _consolidate(db)
+
+        assert _experience_messages(second_rows, old.id) == first_old
+        assert len(_experience_messages(second_rows, new.id)) == 5
+        assert len(dataset) == 5 + 5 + _REG_COUNT
+
+    def test_validation_probe_never_in_training_set(self, db):
+        a = _add_exp(db, "Fact A about the fleet.")
+        b = _add_exp(db, "Fact B about the depot.")
+        datasets = []
+        for _ in range(3):
+            dataset, rows = _consolidate(db)
+            datasets.append(dataset)
+            assert all(r.variant != "validation" for r in rows)
+
+        probes = [ex.messages for ex in db.get_validation_examples([a.id, b.id])]
+        assert len(probes) == 2
+        for dataset in datasets:
+            trained_on = [row["messages"] for row in dataset]
+            for probe in probes:
+                assert probe not in trained_on
+
+    def test_validation_probe_not_duplicated_by_later_runs(self, db):
+        exp = _add_exp(db, "Fact about the harbour.")
+        for _ in range(3):
+            _consolidate(db)
+        assert len(db.get_validation_examples([exp.id])) == 1
+
+    def test_training_set_stable_across_runs_for_unchanged_experiences(self, db):
+        a = _add_exp(db, "Stable fact A.")
+        b = _add_exp(db, "Stable fact B.")
+        first_ds, first_rows = _consolidate(db)
+        second_ds, second_rows = _consolidate(db)
+        third_ds, third_rows = _consolidate(db)
+
+        for exp in (a, b):
+            first = _experience_messages(first_rows, exp.id)
+            assert len(first) == 5
+            assert _experience_messages(second_rows, exp.id) == first
+            assert _experience_messages(third_rows, exp.id) == first
+        assert list(second_ds) == list(first_ds)
+        assert list(third_ds) == list(first_ds)
+
+    def test_existing_db_with_buggy_past_runs_recovers_full_training_set(self, db):
+        """A DB written by the old single-row cache: later runs re-saved the probe
+        as their only row for the experience. The rebuild must skip those and
+        return the full training set of the last run that trained it."""
+        exp = _add_exp(db, "Fact trained before the fix.", status="trained")
+        s1 = Sweep(param_grid=[{}], total=1, created_at="2026-01-01T00:00:00+00:00")
+        s2 = Sweep(param_grid=[{}], total=1, created_at="2026-01-02T00:00:00+00:00")
+        db.create_sweep(s1)
+        db.create_sweep(s2)
+        training = [
+            TrainingExample(run_id=s1.id, experience_id=exp.id, variant="generated",
+                            messages=[{"role": "user", "content": f"Q{i}?"},
+                                      {"role": "assistant", "content": f"A{i}."}])
+            for i in range(5)
+        ]
+        probe = [{"role": "user", "content": "Probe?"}, {"role": "assistant", "content": "Probe."}]
+        db.save_training_examples(training)
+        db.save_training_examples([TrainingExample(run_id=s1.id, experience_id=exp.id,
+                                                   variant="validation", messages=probe)])
+        db.save_training_examples([TrainingExample(run_id=s2.id, experience_id=exp.id,
+                                                   variant="validation", messages=probe)])
+
+        dataset, rows, _val = CurriculumManager(db).build("run-3")
+        assert _experience_messages(rows, exp.id) == [t.messages for t in training]
+        assert probe not in [row["messages"] for row in dataset]
+
+    def test_multiple_past_runs_pick_latest_runs_rows(self, db):
+        exp = _add_exp(db, "Fact trained several times.", status="trained")
+        runs = [
+            Sweep(param_grid=[{}], total=1, created_at=f"2026-01-0{d}T00:00:00+00:00")
+            for d in (1, 2, 3)
+        ]
+        for i, run in enumerate(runs):
+            db.create_sweep(run)
+            db.save_training_examples([
+                TrainingExample(run_id=run.id, experience_id=exp.id, variant="generated",
+                                messages=[{"role": "user", "content": f"run{i} Q{j}?"},
+                                          {"role": "assistant", "content": f"run{i} A{j}."}])
+                for j in range(5)
+            ])
+        _, rows, _val = CurriculumManager(db).build("run-4")
+        contents = [r.messages[0]["content"] for r in rows if r.experience_id == exp.id]
+        assert contents == [f"run2 Q{j}?" for j in range(5)]

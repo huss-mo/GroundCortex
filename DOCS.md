@@ -378,6 +378,8 @@ Training scope = all experiences with status `pending` or `trained`.
 
 This means every LoRA adapter is trained on the complete current knowledge state, not just the delta. An adapter trained on version 3 of a file knows everything version 2 knew plus the new content - there is no incremental stacking. This keeps each adapter self-contained and avoids conflicts between successive training runs.
 
+Each `trained` experience contributes its full set of training examples to every run - the same examples it was first trained on (see [Example Generation](#example-generation)) - so knowledge from earlier runs is trained exactly as strongly as new knowledge. Held-out validation probes are never part of the training set.
+
 **Early exit:** if there are no `pending` experiences (all sources unchanged since the last run), consolidation exits immediately without training. A `skipped` status is returned and no training run record is created.
 
 ### Regularization
@@ -411,6 +413,11 @@ Multiple phrasings of the same fact are critical: a model trained on a single ph
 
 Generated training examples are saved to the `training_examples` table and reused in subsequent runs for experiences that are already `trained`. Only `pending` experiences generate new rows - this avoids regenerating examples for content that hasn't changed.
 
+For each `trained` experience, a run reloads every training row written for it by the most recent run that trained it, and re-saves them under the current run's id. An unchanged experience is therefore trained on the identical set of examples in every run. Rows are selected as follows:
+
+- **Training vs. validation:** rows with `variant = "validation"` are the held-out probes used by the [Quality Gate](#quality-gate). They are always excluded, so a probe is never trained on, and a run that stored only a probe for an experience does not count as having trained it.
+- **Most recent run:** each row's `run_id` is the sweep that wrote it (or, for databases created before sweeps, the training run). Runs are ordered by that record's `created_at`; insertion order breaks ties and ranks any run id found in neither table.
+
 ### Quality Gate
 
 After training completes, the new adapter is evaluated before it is hot-swapped into the
@@ -419,9 +426,12 @@ inference server. Two checks run in sequence:
 **Recall check**
 
 For each experience in the training scope, one held-out validation example is generated at
-consolidation time (stored in `training_examples` with `variant="validation"`). These use
+consolidation time (stored in `training_examples` with `variant="validation"`). It is generated
+once, in the first run that sees the experience, and reused by every later evaluation. These use
 different phrasing and a different angle from the training examples - reasoning, scenario, or
-implication questions rather than direct recall. Up to `EVAL_MAX_PROBES` examples are sampled
+implication questions rather than direct recall. Validation examples are never included in any
+run's training set, so recall measures genuine generalization rather than memorization of the
+probe. Up to `EVAL_MAX_PROBES` examples are sampled
 and run through the adapter. Each answer is scored by a 3-tier judge:
 
 1. Verbatim substring match - cheapest, no model call.
@@ -913,7 +923,7 @@ Field validators handle comma-separated list parsing for `source_paths`, `remote
 | `source_files` | Tracks each source by path/URL with SHA-256 hash and last-seen timestamp |
 | `experiences` | One row per parsed section per ingestion snapshot; status: `pending` / `trained` / `superseded` |
 | `training_runs` | One row per LoRA adapter; records version, trigger, hyperparams, metrics, status, model_name (base model the adapter was trained on), and which adapter is active |
-| `training_examples` | Audit trail of every Q&A training example generated, linked to the experience and run that produced it |
+| `training_examples` | Every Q&A example used by a run, linked to its experience and run: the training rows of each run (reused rows are re-saved under the new run's id) and each experience's held-out validation probe (`variant = "validation"`) |
 
 Version numbers are auto-incremented (`v1`, `v2`, …) based on `COUNT(*)` from `training_runs`.
 
@@ -929,10 +939,11 @@ Pydantic models shared across the pipeline: `Experience`, `TrainingExample`, `Tr
 
 `CurriculumManager` assembles the final HuggingFace `Dataset` for a training run:
 
-1. Load `trained` experiences' existing rows from `training_examples` (reuse, do not regenerate).
-2. Generate new rows for `pending` experiences via `ExampleGenerator`; save them to `training_examples`.
+1. Load each `trained` experience's full set of training rows from the most recent run that trained it (`Database.get_cached_examples`; reuse, do not regenerate; validation probes excluded).
+2. Generate new rows for `pending` experiences via `ExampleGenerator`.
 3. Append the 19 static regularization examples from `groundcortex/static/regularization.json` (always fresh, never cached).
-4. Return the assembled `Dataset`.
+4. Generate a held-out validation probe for each experience in scope that does not have one yet. Probes are returned separately and never added to the `Dataset`.
+5. Return the assembled `Dataset`, the training rows (stamped with the current run's id) and the new probes; the caller saves both to `training_examples`.
 
 #### `training/trainer.py` - LoRA Trainer
 
@@ -1034,8 +1045,9 @@ Compute SHA-256 → compare against source_files table
 count_pending() == 0? → return "skipped"
      │
      ▼ CurriculumManager (uses InferenceManager.generate_base for example generation)
-Load trained experiences → fetch cached training_examples rows
+Load trained experiences → fetch each one's training rows from its latest run (no validation probes)
 Load pending experiences → run ExampleGenerator → save new training_examples rows
+Generate validation probes for experiences without one (held out, not trained on)
 Append 19 regularization examples
 Assemble HuggingFace Dataset
      │

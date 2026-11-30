@@ -33,9 +33,14 @@ def _load_regularization(run_id: str) -> list[TrainingExample]:
 class CurriculumManager:
     """Builds the HuggingFace Dataset for a training run.
 
-    For trained experiences: loads cached TrainingExample rows from the DB.
-    For pending experiences: generates new rows via ExampleGenerator and saves them.
+    For trained experiences: reloads the full set of training rows from the
+    most recent run that trained each one (never the held-out validation
+    probe), so an unchanged experience is trained on the same examples every
+    run.
+    For pending experiences: generates new rows via ExampleGenerator.
     Always appends static regularization examples (never cached).
+    Validation probes are generated only for experiences that have none and are
+    never part of the training dataset.
     """
 
     def __init__(self, db: Database, generate_fn: GenerateFn | None = None) -> None:
@@ -54,7 +59,8 @@ class CurriculumManager:
         pending_ids = {exp.id for exp in scope if exp.status == "pending"}
         trained_ids = [exp.id for exp in scope if exp.status == "trained"]
 
-        # Load cached examples for already-trained experiences
+        # Reload every training row (no validation probes) of each trained
+        # experience from the latest run that trained it
         cached = self._db.get_cached_examples(trained_ids)
 
         # Generate new examples for pending experiences; re-stamp with new run_id
@@ -70,7 +76,8 @@ class CurriculumManager:
 
         all_examples = cached + new_examples + regularization
 
-        # Re-stamp cached examples with the current run_id for the audit trail
+        # Re-stamp cached examples with the current run_id for the audit trail;
+        # once saved, they become the latest run's rows for these experiences
         stamped: list[TrainingExample] = []
         for ex in cached:
             stamped.append(

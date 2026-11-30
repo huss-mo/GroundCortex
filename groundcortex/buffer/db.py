@@ -524,23 +524,55 @@ class Database:
             return [self._row_to_run(r) for r in rows]
 
     def get_cached_examples(self, experience_ids: list[str]) -> list[TrainingExample]:
-        """Load the most-recent training examples for already-trained experiences."""
+        """Load the full training set of each already-trained experience.
+
+        For every experience, returns all of its training rows written by the
+        most recent run that has training rows for it, in insertion order. The
+        held-out validation probe (variant='validation') is never returned, so
+        it cannot leak into a training set, and a run that saved only a probe
+        for an experience is not treated as having trained it.
+
+        The most recent run is the one whose sweep (or, for runs written before
+        sweeps existed, training run) has the latest created_at. Run ids found
+        in neither table rank below known runs, and ties fall back to insertion
+        order.
+        """
         if not experience_ids:
             return []
         placeholders = ",".join("?" * len(experience_ids))
         with self._conn() as con:
-            # Use the latest run's examples per experience (highest rowid wins)
             rows = con.execute(
                 f"""
+                WITH runs AS (
+                    SELECT te.experience_id,
+                           te.run_id,
+                           MAX(COALESCE(s.created_at, tr.created_at, '')) AS run_created_at,
+                           MAX(te.rowid) AS last_rowid
+                    FROM training_examples te
+                    LEFT JOIN sweeps s ON s.id = te.run_id
+                    LEFT JOIN training_runs tr ON tr.id = te.run_id
+                    WHERE te.experience_id IN ({placeholders})
+                      AND te.variant != 'validation'
+                    GROUP BY te.experience_id, te.run_id
+                ),
+                latest AS (
+                    SELECT experience_id, run_id
+                    FROM (
+                        SELECT experience_id, run_id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY experience_id
+                                   ORDER BY run_created_at DESC, last_rowid DESC
+                               ) AS rn
+                        FROM runs
+                    )
+                    WHERE rn = 1
+                )
                 SELECT te.*
                 FROM training_examples te
-                INNER JOIN (
-                    SELECT experience_id, MAX(rowid) AS max_rowid
-                    FROM training_examples
-                    WHERE experience_id IN ({placeholders})
-                    GROUP BY experience_id
-                ) latest ON te.experience_id = latest.experience_id
-                         AND te.rowid = latest.max_rowid
+                INNER JOIN latest ON te.experience_id = latest.experience_id
+                                 AND te.run_id = latest.run_id
+                WHERE te.variant != 'validation'
+                ORDER BY te.rowid
                 """,
                 experience_ids,
             ).fetchall()

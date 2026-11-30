@@ -38,7 +38,8 @@ Consolidation is triggered by the cron scheduler (default: 2 AM daily) or by cal
 **Key properties:**
 
 - Each LoRA is trained fresh from the base model, never stacked on a previous LoRA. This keeps adapters self-contained and prevents drift across runs.
-- Training scope includes the full current knowledge state - all `pending` and `trained` experiences - not just the delta. The new adapter knows everything the previous one knew, plus what changed.
+- Training scope includes the full current knowledge state - all `pending` and `trained` experiences - not just the delta. Already-trained experiences are retrained on the same full set of examples they were first trained on, so the new adapter knows everything the previous one knew, plus what changed.
+- Each experience also gets one held-out validation question that is never trained on; the quality gate uses it to check recall before a new adapter goes live.
 - Regularization is non-negotiable. Every run mixes in general Q&A examples that preserve the model's broad capability while domain knowledge is injected.
 - On startup, the previously active adapter is reloaded automatically. Restarts do not reset the model state.
 

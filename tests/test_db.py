@@ -289,11 +289,13 @@ class TestTrainingExamples:
     def test_get_cached_examples_empty_ids_returns_empty(self, db):
         assert db.get_cached_examples([]) == []
 
-    def test_get_cached_examples_returns_latest_row_per_experience(self, db):
+    def test_get_cached_examples_returns_latest_run_per_experience(self, db):
         exp = _exp(status="trained")
         db.add_experience(exp)
         r1 = _run(version="v1")
+        r1.created_at = "2026-01-01T00:00:00+00:00"
         r2 = _run(version="v2")
+        r2.created_at = "2026-01-02T00:00:00+00:00"
         db.create_training_run(r1)
         db.create_training_run(r2)
         ex1 = _example(r1.id, exp.id, variant="direct")
@@ -301,7 +303,93 @@ class TestTrainingExamples:
         db.save_training_examples([ex1, ex2])
         cached = db.get_cached_examples([exp.id])
         assert len(cached) == 1
-        assert cached[0].variant == "negative"  # latest row wins
+        assert cached[0].variant == "negative"  # latest run wins
+
+    def test_get_cached_examples_returns_every_row_of_latest_run(self, db):
+        exp = _exp(status="trained")
+        db.add_experience(exp)
+        old = _run(version="v1")
+        old.created_at = "2026-01-01T00:00:00+00:00"
+        new = _run(version="v2")
+        new.created_at = "2026-01-02T00:00:00+00:00"
+        db.create_training_run(old)
+        db.create_training_run(new)
+        db.save_training_examples([_example(old.id, exp.id, "direct") for _ in range(5)])
+        new_rows = [_example(new.id, exp.id, "generated") for _ in range(5)]
+        db.save_training_examples(new_rows)
+        cached = db.get_cached_examples([exp.id])
+        assert [c.id for c in cached] == [r.id for r in new_rows]
+
+    def test_get_cached_examples_never_returns_validation_rows(self, db):
+        exp = _exp(status="trained")
+        db.add_experience(exp)
+        run = _run(version="v1")
+        db.create_training_run(run)
+        training = [_example(run.id, exp.id, "generated") for _ in range(5)]
+        db.save_training_examples(training)
+        # Validation rows are saved after the training rows, so they carry the highest rowid.
+        db.save_training_examples([_example(run.id, exp.id, "validation")])
+        cached = db.get_cached_examples([exp.id])
+        assert len(cached) == 5
+        assert all(c.variant != "validation" for c in cached)
+
+    def test_get_cached_examples_ignores_runs_with_only_validation_rows(self, db):
+        exp = _exp(status="trained")
+        db.add_experience(exp)
+        r1 = _run(version="v1")
+        r1.created_at = "2026-01-01T00:00:00+00:00"
+        r2 = _run(version="v2")
+        r2.created_at = "2026-01-02T00:00:00+00:00"
+        db.create_training_run(r1)
+        db.create_training_run(r2)
+        training = [_example(r1.id, exp.id, "generated") for _ in range(5)]
+        db.save_training_examples(training)
+        db.save_training_examples([_example(r2.id, exp.id, "validation")])
+        cached = db.get_cached_examples([exp.id])
+        assert [c.id for c in cached] == [r.id for r in training]
+
+    def test_get_cached_examples_orders_runs_by_creation_time_not_rowid(self, db):
+        exp = _exp(status="trained")
+        db.add_experience(exp)
+        older = _run(version="v1")
+        older.created_at = "2026-01-01T00:00:00+00:00"
+        db.create_training_run(older)
+        newer = Sweep(param_grid=[{}], total=1, created_at="2026-02-01T00:00:00+00:00")
+        db.create_sweep(newer)
+        newer_rows = [_example(newer.id, exp.id, "generated") for _ in range(3)]
+        # Insert the newer run's rows first so rowid order disagrees with run order.
+        db.save_training_examples(newer_rows)
+        db.save_training_examples([_example(older.id, exp.id, "direct") for _ in range(5)])
+        cached = db.get_cached_examples([exp.id])
+        assert [c.id for c in cached] == [r.id for r in newer_rows]
+
+    def test_get_cached_examples_falls_back_to_insertion_order_for_unknown_runs(self, db):
+        exp = _exp(status="trained")
+        db.add_experience(exp)
+        db.save_training_examples([_example("unknown-1", exp.id, "direct") for _ in range(5)])
+        later = [_example("unknown-2", exp.id, "generated") for _ in range(2)]
+        db.save_training_examples(later)
+        cached = db.get_cached_examples([exp.id])
+        assert [c.id for c in cached] == [r.id for r in later]
+
+    def test_get_cached_examples_selects_latest_run_per_experience_independently(self, db):
+        a = _exp(content="fact a", status="trained")
+        b = _exp(content="fact b", status="trained")
+        db.add_experience(a)
+        db.add_experience(b)
+        r1 = _run(version="v1")
+        r1.created_at = "2026-01-01T00:00:00+00:00"
+        r2 = _run(version="v2")
+        r2.created_at = "2026-01-02T00:00:00+00:00"
+        db.create_training_run(r1)
+        db.create_training_run(r2)
+        a_rows = [_example(r1.id, a.id, "generated") for _ in range(5)]
+        db.save_training_examples(a_rows)
+        db.save_training_examples([_example(r1.id, b.id, "generated") for _ in range(5)])
+        b_rows = [_example(r2.id, b.id, "generated") for _ in range(5)]
+        db.save_training_examples(b_rows)
+        cached = db.get_cached_examples([a.id, b.id])
+        assert {c.id for c in cached} == {r.id for r in a_rows + b_rows}
 
     def test_save_regularization_rows_with_no_experience_id(self, db):
         run = _run(version="v1")
@@ -330,10 +418,9 @@ class TestTrainingExamples:
         db.create_training_run(run)
         examples = [_example(run.id, exp.id, v) for v in ["direct", "negative", "scenario"]]
         db.save_training_examples(examples)
-        # All three are saved; get_cached returns only the last one
+        # All three belong to the same run, so all three are returned in insertion order
         cached = db.get_cached_examples([exp.id])
-        assert len(cached) == 1
-        assert cached[0].variant == "scenario"
+        assert [c.variant for c in cached] == ["direct", "negative", "scenario"]
 
 
 # ---------------------------------------------------------------------------
