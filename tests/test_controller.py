@@ -597,6 +597,66 @@ class TestSurpriseProbe:
         assert probe_surprise([exp], db, FakeManager(fail=True), "r") == {exp.id: None}
 
 
+class _Tok:
+    """Character-level fake tokenizer with a trivial chat template."""
+
+    eos_token_id = None
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+        return "<u>" + messages[-1]["content"] + "<a>"
+
+    def __call__(self, text, add_special_tokens=False, return_tensors=None):
+        return {"input_ids": [ord(c) % 50 for c in text]}
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) % 50 for c in text]
+
+
+class TestAnswerNll:
+    def test_peft_scores_answer_tokens_only(self, tmp_path):
+        import types
+
+        import torch
+        from groundcortex.inference.manager import InferenceManager
+
+        class FakeModel:
+            def __call__(self, input_ids, labels):
+                self.ids, self.labels = input_ids, labels
+                return types.SimpleNamespace(loss=torch.tensor(2.5))
+
+        m = InferenceManager(_cfg(tmp_path))
+        m._device = "cpu"
+        m._base_model, m._tokenizer = FakeModel(), _Tok()
+        assert m.answer_nll("Q?", "ans") == 2.5
+        n_prompt = len("<u>Q?<a>")
+        labels = m._base_model.labels[0].tolist()
+        assert labels[:n_prompt] == [-100] * n_prompt
+        assert labels[n_prompt:] == m._base_model.ids[0].tolist()[n_prompt:]
+        assert len(labels) == n_prompt + 3
+
+    def test_peft_requires_loaded_model(self, tmp_path):
+        from groundcortex.inference.manager import InferenceManager
+        with pytest.raises(RuntimeError):
+            InferenceManager(_cfg(tmp_path)).answer_nll("q", "a")
+
+    def test_mlx_uniform_logits_give_log_vocab(self, tmp_path):
+        mx = pytest.importorskip("mlx.core")
+        import math
+
+        import mlx.nn as nn
+        from groundcortex.inference.mlx_manager import MLXInferenceManager
+
+        class Uniform(nn.Module):
+            def __call__(self, ids):
+                return mx.zeros((ids.shape[0], ids.shape[1], 50))
+
+        m = MLXInferenceManager(_cfg(tmp_path))
+        m._model, m._tokenizer = Uniform(), _Tok()
+        m._model.train()
+        assert m.answer_nll("Q?", "answer") == pytest.approx(math.log(50), rel=1e-5)
+        assert m._model.training is True      # training flag restored
+
+
 # ---------------------------------------------------------------------------
 # Controller scope: selection, maturation, persistence
 # ---------------------------------------------------------------------------
