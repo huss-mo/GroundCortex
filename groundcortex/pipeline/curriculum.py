@@ -134,7 +134,7 @@ class CurriculumManager:
         selected = set(train_ids)
         trained_sel = [exp.id for exp in scope if exp.status == "trained" and exp.id in selected]
 
-        cached = self._db.get_latest_training_examples(trained_sel)
+        cached = self._db.get_cached_examples(trained_sel)
         have_cache = {ex.experience_id for ex in cached}
 
         new_examples: list[TrainingExample] = []

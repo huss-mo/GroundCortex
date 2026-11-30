@@ -795,48 +795,6 @@ class Database:
             ).fetchall()
             return [self._row_to_run(r) for r in rows]
 
-    def get_latest_training_examples(self, experience_ids: list[str]) -> list[TrainingExample]:
-        """All non-validation training examples of each experience's most recent run.
-
-        Used by the explicit-scope (controller) curriculum: per experience, it
-        returns every training row written by the latest run that has training
-        rows for it, and never the held-out validation probe.
-        """
-        if not experience_ids:
-            return []
-        placeholders = ",".join("?" * len(experience_ids))
-        with self._conn() as con:
-            rows = con.execute(
-                f"""
-                SELECT te.*
-                FROM training_examples te
-                INNER JOIN (
-                    SELECT t.experience_id, t.run_id
-                    FROM training_examples t
-                    INNER JOIN (
-                        SELECT experience_id, MAX(rowid) AS max_rowid
-                        FROM training_examples
-                        WHERE experience_id IN ({placeholders}) AND variant != 'validation'
-                        GROUP BY experience_id
-                    ) m ON t.rowid = m.max_rowid
-                ) latest ON te.experience_id = latest.experience_id
-                         AND te.run_id = latest.run_id
-                WHERE te.variant != 'validation'
-                ORDER BY te.rowid ASC
-                """,
-                experience_ids,
-            ).fetchall()
-            return [
-                TrainingExample(
-                    id=r["id"],
-                    run_id=r["run_id"],
-                    experience_id=r["experience_id"],
-                    variant=r["variant"],
-                    messages=json.loads(r["messages"]),
-                )
-                for r in rows
-            ]
-
     def get_cached_examples(self, experience_ids: list[str]) -> list[TrainingExample]:
         """Load the full training set of each already-trained experience.
 

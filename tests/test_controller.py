@@ -884,7 +884,7 @@ class TestRunConsolidationWithController:
         # every pending experience was processed (examples cached) even if not selected
         assert db.count_pending() == 0
         code = _exp_by_text(db, "QX-4471")
-        assert len(db.get_latest_training_examples([code.id])) == 5
+        assert len(db.get_cached_examples([code.id])) == 5
         st = db.get_control(run.experience_ids)
         assert all(s["last_consolidated_at"] and s["consolidation_strength"] == 1.0
                    for s in st.values())

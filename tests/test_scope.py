@@ -171,7 +171,7 @@ class TestSubsetScope:
         assert result["scope"] == {"strategy": "subset", "experiences": 1}
         # B was processed (examples generated & cached), just not trained on
         assert db.count_pending() == 0
-        assert len(db.get_latest_training_examples([b.id])) == 5
+        assert len(db.get_cached_examples([b.id])) == 5
 
     def test_selected_trained_experience_reuses_all_rows_never_validation(self, tmp_path, db):
         from groundcortex.pipeline.scope import SubsetScope
