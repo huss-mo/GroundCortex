@@ -19,6 +19,7 @@ from groundcortex.config import GroundCortexConfig
 from groundcortex.ingestion.file_adapter import FileAdapter
 from groundcortex.pipeline.curriculum import CurriculumManager
 from groundcortex.pipeline.models import Sweep, SweepRun, TrainingRun
+from groundcortex.pipeline.scope import DEFAULT_SCOPE, ScopeStrategy
 from groundcortex.training.trainer import create_trainer
 
 if TYPE_CHECKING:
@@ -48,10 +49,16 @@ async def run_sweep(
     db: Database,
     config: GroundCortexConfig,
     inference_manager: "InferenceManager | None" = None,
+    scope_strategy: ScopeStrategy | None = None,
 ) -> dict:
-    """Run (or resume) a hyperparameter sweep and return a status dict."""
+    """Run (or resume) a hyperparameter sweep and return a status dict.
+
+    scope_strategy chooses the experiences to train on (default: all pending +
+    trained). A resumed sweep reuses the scope recorded when it started.
+    """
     loop = asyncio.get_running_loop()
     generate_fn = inference_manager.generate_base if inference_manager is not None else None
+    strategy = scope_strategy if scope_strategy is not None else DEFAULT_SCOPE
 
     # ------------------------------------------------------------------
     # A. Resume or start
@@ -66,7 +73,11 @@ async def run_sweep(
 
         # Rebuild dataset (curriculum uses cached training_examples from DB)
         curriculum = CurriculumManager(db, generate_fn)
-        dataset, all_rows, val_rows = curriculum.build(sweep.id)
+        scope_ids = sweep.scope_ids
+        if scope_ids is None:
+            dataset, all_rows, val_rows = curriculum.build(sweep.id)
+        else:
+            dataset, all_rows, val_rows = curriculum.build(sweep.id, train_ids=scope_ids)
 
         # Handle any experiences that became pending after the sweep started
         scope = db.get_training_scope()
@@ -81,7 +92,7 @@ async def run_sweep(
             db.mark_trained(new_pending_ids, sweep.id)
             scope = db.get_training_scope()
 
-        experience_ids = [e.id for e in scope]
+        experience_ids = [e.id for e in scope] if scope_ids is None else list(scope_ids)
 
     else:
         # ------------------------------------------------------------------
@@ -113,6 +124,25 @@ async def run_sweep(
         # ------------------------------------------------------------------
         grid = _build_grid(config)
         sweep = Sweep(param_grid=grid, total=len(grid))
+
+        # Scope selection: the default strategy returns None (all pending +
+        # trained); another strategy returns an explicit list of experience ids.
+        scope_ids = await loop.run_in_executor(None, strategy.select, db, sweep.id)
+        if scope_ids is not None and not scope_ids:
+            logger.info("Scope strategy '%s' selected no experiences — skipping training.",
+                        strategy.name)
+            # Record the cycle (no trials) so cycle-based policies can count it.
+            sweep.scope_ids = []
+            sweep.status = "complete"
+            sweep.completed_at = _now()
+            db.create_sweep(sweep)
+            return {
+                "status": "skipped",
+                "reason": "empty_scope",
+                "new_experiences": total_new,
+                "total_pending": db.count_pending(),
+            }
+        sweep.scope_ids = scope_ids
         db.create_sweep(sweep)
 
         sweep_runs = [
@@ -121,11 +151,14 @@ async def run_sweep(
         ]
 
         curriculum = CurriculumManager(db, generate_fn)
-        dataset, all_rows, val_rows = curriculum.build(sweep.id)
+        if scope_ids is None:
+            dataset, all_rows, val_rows = curriculum.build(sweep.id)
+        else:
+            dataset, all_rows, val_rows = curriculum.build(sweep.id, train_ids=scope_ids)
 
         scope = db.get_training_scope()
         pending_ids = [e.id for e in scope if e.status == "pending"]
-        experience_ids = [e.id for e in scope]
+        experience_ids = [e.id for e in scope] if scope_ids is None else list(scope_ids)
 
         db.save_training_examples(all_rows)
         if val_rows:
@@ -145,6 +178,9 @@ async def run_sweep(
         if active_run is not None:
             prev_adapter_path = active_run.adapter_path
             prev_version = active_run.version
+
+    # Per-probe quality-gate results per trial, logged for the winner.
+    trial_probes: dict[str, list[dict]] = {}
 
     for sweep_run in sweep_runs:
         if sweep_run.status not in ("pending", "evaluating"):
@@ -219,6 +255,7 @@ async def run_sweep(
                     db.update_sweep_run(sweep_run.id, status="failed", completed_at=_now())
                     continue
 
+                trial_probes[sweep_run.id] = list(getattr(eval_result, "probes", None) or [])
                 db.update_sweep_run(
                     sweep_run.id,
                     status="complete",
@@ -281,6 +318,14 @@ async def run_sweep(
     )
     db.create_training_run(run)
 
+    # Per-experience longitudinal eval log (one row per recall probe of the winner).
+    probes = trial_probes.get(winner.id, [])
+    if probes:
+        ts = _now()
+        db.add_experience_evals([
+            {**p, "run_id": run.id, "ts": ts} for p in probes if p.get("experience_id")
+        ])
+
     if passed:
         db.set_active_run(run.id)
         if inference_manager is not None:
@@ -297,6 +342,12 @@ async def run_sweep(
 
     db.update_sweep(sweep.id, status="complete", completed_at=_now())
 
+    if strategy is not DEFAULT_SCOPE:
+        try:
+            strategy.after_run(db, run_id=run.id, scope_ids=sweep.scope_ids, passed=passed)
+        except Exception:
+            logger.exception("Scope strategy '%s' after_run failed", strategy.name)
+
     metrics = {
         "recall_pct": winner.recall_pct or 0.0,
         "sanity_pct": winner.sanity_pct or 0.0,
@@ -306,7 +357,7 @@ async def run_sweep(
         sweep.id[:8], winner.combo_index, version,
         (winner.recall_pct or 0.0) * 100, (winner.sanity_pct or 0.0) * 100,
     )
-    return {
+    result = {
         "status": "complete" if passed else "no-pass",
         "version": version,
         "run_id": run.id,
@@ -318,3 +369,6 @@ async def run_sweep(
         "winner_trial": winner.combo_index,
         "winner_params": winner.params,
     }
+    if sweep.scope_ids is not None:
+        result["scope"] = {"strategy": strategy.name, "experiences": len(sweep.scope_ids)}
+    return result

@@ -47,14 +47,23 @@ class CurriculumManager:
         self._db = db
         self._generator = ExampleGenerator(generate_fn)
 
-    def build(self, run_id: str) -> tuple[Dataset, list[TrainingExample], list[TrainingExample]]:
+    def build(
+        self, run_id: str, train_ids: list[str] | None = None,
+    ) -> tuple[Dataset, list[TrainingExample], list[TrainingExample]]:
         """Return (hf_dataset, training_rows, validation_rows).
 
         The caller is responsible for saving all returned rows to the DB after
         the run_id is committed (to maintain FK integrity). Validation rows are
         returned separately so the caller can re-stamp them with the real run_id
         before saving - they must be in the DB before evaluate_adapter() runs.
+
+        train_ids=None is the default scope: every pending + trained experience.
+        An explicit list (from a scope strategy) trains only those experiences;
+        see _build_subset().
         """
+        if train_ids is not None:
+            return self._build_subset(run_id, train_ids)
+
         scope = self._db.get_training_scope()
         pending_ids = {exp.id for exp in scope if exp.status == "pending"}
         trained_ids = [exp.id for exp in scope if exp.status == "trained"]
@@ -107,4 +116,57 @@ class CurriculumManager:
         hf_data = [{"messages": ex.messages} for ex in all_examples]
         dataset = Dataset.from_list(hf_data)
 
+        return dataset, all_rows, new_val
+
+    def _build_subset(
+        self, run_id: str, train_ids: list[str],
+    ) -> tuple[Dataset, list[TrainingExample], list[TrainingExample]]:
+        """Explicit scope: the dataset holds only train_ids' examples + regularization.
+
+        Bookkeeping matches the default path, so the training_examples cache stays
+        complete whatever the selection: examples are generated (and returned for
+        saving) for every pending experience, selected or not, and every current
+        experience gets a held-out validation example. Selected trained
+        experiences reuse all training rows of their most recent run (never the
+        validation probe); a selected experience with no stored rows is generated.
+        """
+        scope = self._db.get_training_scope()
+        selected = set(train_ids)
+        trained_sel = [exp.id for exp in scope if exp.status == "trained" and exp.id in selected]
+
+        cached = self._db.get_latest_training_examples(trained_sel)
+        have_cache = {ex.experience_id for ex in cached}
+
+        new_examples: list[TrainingExample] = []
+        for exp in scope:
+            needs = exp.status == "pending" or (exp.id in selected and exp.id not in have_cache)
+            if needs:
+                new_examples.extend(self._generator.generate(exp, run_id))
+
+        regularization = _load_regularization(run_id)
+
+        stamped = [
+            TrainingExample(
+                id=str(uuid.uuid4()),
+                run_id=run_id,
+                experience_id=ex.experience_id,
+                variant=ex.variant,
+                messages=ex.messages,
+            )
+            for ex in cached
+        ]
+        train_new = [ex for ex in new_examples if ex.experience_id in selected]
+        all_examples = cached + train_new + regularization
+        all_rows = stamped + new_examples + regularization
+
+        existing_val = {
+            ex.experience_id
+            for ex in self._db.get_validation_examples([exp.id for exp in scope])
+        }
+        new_val = [
+            self._generator.generate_validation(exp, run_id)
+            for exp in scope if exp.id not in existing_val
+        ]
+
+        dataset = Dataset.from_list([{"messages": ex.messages} for ex in all_examples])
         return dataset, all_rows, new_val
