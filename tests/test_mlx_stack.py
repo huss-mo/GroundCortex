@@ -266,6 +266,71 @@ def test_manager_unstacked_path_never_imports_stack_code(config, tmp_path):
         m.assert_not_called()
 
 
+def test_manager_unstacked_reactivate_after_unload_serves_adapter(config, tmp_path):
+    """Depth 0: adapter -> base -> adapter must serve the adapter again.
+
+    unload_adapter() zeroes the LoRA scales and load_weights() does not restore
+    them, so every activation sets the scale from the adapter's own config.
+    """
+    p1, w1 = _write_adapter(tmp_path / "a1", seed=1, scale=2.0)
+    p2, w2 = _write_adapter(tmp_path / "a2", seed=2, scale=0.5)
+    ref = _model()
+    x = _x()
+    base_out = ref(x)
+    mgr = _manager(config, _model())
+
+    mgr.load_adapter(p1, "v1")                        # first load: load_adapters()
+    out1 = mgr._model(x)
+    assert _close(out1, _reference(ref, x, [(w1, 2.0)]))
+    assert not _close(out1, base_out)
+    mgr.load_adapter(p2, "v2")                        # hot-swap: v2's own scale
+    out2 = mgr._model(x)
+    assert _close(out2, _reference(ref, x, [(w2, 0.5)]))
+
+    mgr.unload_adapter()
+    assert _close(mgr._model(x), base_out)
+
+    mgr.set_active("v1")
+    assert mgr.get_active_version() == "v1"
+    out = mgr._model(x)
+    assert not _close(out, base_out)
+    assert _close(out, out1)
+    mgr.set_active("v2")
+    assert _close(mgr._model(x), out2)
+
+    # generate_base bypasses the adapter and restores it afterwards.
+    seen = {}
+    def fake_generate(messages, max_new_tokens=512, **kw):
+        seen["out"] = mgr._model(x)
+        return "ok"
+    with patch.object(mgr, "generate", side_effect=fake_generate):
+        mgr.generate_base([{"role": "user", "content": "q"}])
+    assert _close(seen["out"], base_out)
+    assert _close(mgr._model(x), out2)
+
+    mgr.unload_adapter()
+    mgr.load_adapter(p1, "v1")                        # hot-swap load after base
+    assert _close(mgr._model(x), out1)
+    assert mgr._stacking_used is False
+
+
+def test_manager_unstacked_scale_from_alpha_and_rank(config, tmp_path):
+    """A config with alpha and rank but no scale gets scale = alpha / rank."""
+    p1, _ = _write_adapter(tmp_path / "a1", seed=1, scale=2.0)
+    p2, w2 = _write_adapter(tmp_path / "a2", seed=2)
+    (tmp_path / "a2" / "adapter_config.json").write_text(json.dumps({
+        "fine_tune_type": "lora", "num_layers": 2,
+        "lora_parameters": {"rank": RANK, "dropout": 0.0, "alpha": 8.0},
+    }))
+    ref = _model()
+    x = _x()
+    mgr = _manager(config, _model())
+    mgr.load_adapter(p1, "v1")
+    mgr.unload_adapter()
+    mgr.load_adapter(p2, "v2")
+    assert _close(mgr._model(x), _reference(ref, x, [(w2, 8.0 / RANK)]))
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # MLXTrainer passes the stack to the training subprocess only when stacked
 # ──────────────────────────────────────────────────────────────────────────────

@@ -97,8 +97,11 @@ class MLXInferenceManager:
 
         logger.info("Loading MLX adapter %s from %s", version_id, adapter_path)
         if self._lora_applied:
-            # LoRA structure already in place; just hot-swap the weights.
+            # LoRA structure already in place; just hot-swap the weights and
+            # set this adapter's scale (zeroed by unload_adapter(), or another
+            # adapter's value).
             self._swap_weights(adapter_path)
+            self._restore_scale(adapter_path)
         else:
             from mlx_lm.tuner.utils import load_adapters
             load_adapters(self._model, adapter_path)
@@ -115,9 +118,11 @@ class MLXInferenceManager:
             self._activate_stacked(version_id)
             return
         # LoRA structure is already in place; only the weights need to change.
-        # _swap_weights reloads checkpoint weights (including scales), so this
-        # also re-enables adapters that were zeroed by unload_adapter().
-        self._swap_weights(self._adapter_paths[version_id])
+        # The LoRA scale is a plain attribute, not a weight, so load_weights()
+        # leaves it as it was (0.0 after unload_adapter()); set it explicitly.
+        adapter_path = self._adapter_paths[version_id]
+        self._swap_weights(adapter_path)
+        self._restore_scale(adapter_path)
         self._active_version = version_id
         logger.info("MLX active adapter set to %s", version_id)
 
@@ -143,10 +148,33 @@ class MLXInferenceManager:
 
     @staticmethod
     def _adapter_scale(adapter_path: str) -> float:
+        """LoRA scale from the adapter's adapter_config.json.
+
+        mlx-lm applies lora_parameters.scale; configs that only carry alpha and
+        rank get alpha / rank (how GroundCortex derives the scale it writes).
+        """
         import json
         from pathlib import Path
         cfg = json.loads((Path(adapter_path) / "adapter_config.json").read_text(encoding="utf-8"))
-        return float(cfg["lora_parameters"]["scale"])
+        params = cfg["lora_parameters"]
+        if "scale" in params:
+            return float(params["scale"])
+        return float(params["alpha"]) / float(params["rank"])
+
+    def _restore_scale(self, adapter_path: str) -> None:
+        """Set every LoRA layer's scale to the value in adapter_path's config.
+
+        Leaves the scales unchanged (with a warning) if the config cannot be
+        read; mlx-lm cannot load such an adapter in the first place.
+        """
+        try:
+            scale = self._adapter_scale(adapter_path)
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
+            logger.warning("Could not read the LoRA scale of %s (%s); scale left unchanged.",
+                           adapter_path, exc)
+            return
+        for m in _iter_lora_layers(self._model):
+            m.scale = scale
 
     def _member_deltas(self, path: str) -> tuple:
         if path not in self._delta_cache:

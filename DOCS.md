@@ -1719,7 +1719,8 @@ sanity scores and exits. Use `--force` / `-f` to bypass the quality gate and loa
 
 `"base"` unloads LoRA entirely so the next generation request uses the raw base model weights.
 This does not reload the model - adapters remain loaded in memory and can be re-enabled with any
-subsequent `--switch <version>` call. The same `"base"` value is also accepted by the MCP
+subsequent `--switch <version>` call, which serves that adapter exactly as before (its weights and
+its LoRA scale from `adapter_config.json`). The same `"base"` value is also accepted by the MCP
 `switch_adapter` tool.
 
 Auth: if `GROUNDCORTEX_INFERENCE_API_KEY` is set, the CLI reads it from `.env` and passes it
