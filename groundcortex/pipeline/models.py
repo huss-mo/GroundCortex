@@ -54,6 +54,11 @@ class TrainingRun(BaseModel):
     is_active: bool = False
     created_at: str = Field(default_factory=_now)
     completed_at: str | None = None
+    # Adapter stacking: GROUNDCORTEX_ADAPTER_STACK_DEPTH used to train this
+    # adapter, and the run ids of the frozen adapters it was trained on top of
+    # (oldest first). The adapter is always loaded with exactly this stack.
+    stack_depth: int = 0
+    adapter_stack: list[str] = Field(default_factory=list)
 
 
 class Sweep(BaseModel):
@@ -66,6 +71,11 @@ class Sweep(BaseModel):
     # Explicit training scope chosen by a scope strategy (experience ids), or
     # None for the default scope (all pending + trained experiences).
     scope_ids: list[str] | None = None
+    # Adapter stacking: every trial of this sweep is trained on the same frozen
+    # stack (run ids, oldest first), chosen when the sweep starts. The winning
+    # training run records the same depth and stack.
+    stack_depth: int = 0
+    adapter_stack: list[str] = Field(default_factory=list)
 
 
 class SweepRun(BaseModel):

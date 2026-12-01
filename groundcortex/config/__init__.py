@@ -157,6 +157,13 @@ class GroundCortexConfig(BaseSettings):
     # Both backends (mlx-lm and PEFT/TRL) respect this field.
     num_lora_layers: list[int] = Field(default_factory=lambda: [0])
 
+    # Adapter stacking. 0 = every adapter is trained and served over the base
+    # model only. d >= 1 = a new adapter is trained (and served) with up to the
+    # last d previous adapters loaded underneath it, frozen. Each adapter
+    # records the depth and stack it was trained with and can only be loaded
+    # while this setting equals that depth. Supported on the MLX backend only.
+    adapter_stack_depth: int = Field(default=0, ge=0)
+
     # Ingestion - local
     source_paths: list[Path] = []
 

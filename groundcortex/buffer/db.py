@@ -154,6 +154,18 @@ class Database:
             except sqlite3.OperationalError:
                 pass  # column already exists
 
+            # Migration: adapter stacking (idempotent). Existing rows get
+            # depth 0 and an empty stack, i.e. trained over the base model.
+            for table in ("training_runs", "sweeps"):
+                for ddl in (
+                    "stack_depth INTEGER NOT NULL DEFAULT 0",
+                    "adapter_stack TEXT NOT NULL DEFAULT '[]'",
+                ):
+                    try:
+                        con.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+                    except sqlite3.OperationalError:
+                        pass  # column already exists
+
             # Controller decisions (sidecar, keyed by experience id) and
             # per-probe quality-gate results (longitudinal eval log).
             con.executescript("""
@@ -479,15 +491,15 @@ class Database:
                 INSERT INTO training_runs
                     (id, version, trigger, adapter_path, experience_ids,
                      hyperparams, metrics, status, is_active, created_at, completed_at,
-                     model_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     model_name, stack_depth, adapter_stack)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run.id, run.version, run.trigger, run.adapter_path,
                     json.dumps(run.experience_ids), json.dumps(run.hyperparams),
                     json.dumps(run.metrics) if run.metrics else None,
                     run.status, int(run.is_active), run.created_at, run.completed_at,
-                    run.model_name,
+                    run.model_name, run.stack_depth, json.dumps(run.adapter_stack),
                 ),
             )
 
@@ -501,6 +513,8 @@ class Database:
             fields["hyperparams"] = json.dumps(fields["hyperparams"])
         if "metrics" in fields and fields["metrics"] is not None:
             fields["metrics"] = json.dumps(fields["metrics"])
+        if "adapter_stack" in fields:
+            fields["adapter_stack"] = json.dumps(fields["adapter_stack"])
         if "is_active" in fields:
             fields["is_active"] = int(fields["is_active"])
 
@@ -585,7 +599,58 @@ class Database:
             is_active=bool(row["is_active"]),
             created_at=row["created_at"],
             completed_at=row["completed_at"],
+            stack_depth=row["stack_depth"],
+            adapter_stack=json.loads(row["adapter_stack"] or "[]"),
         )
+
+    def find_stack_dependents(self, run_id: str) -> list[TrainingRun]:
+        """Runs (not deleted or failed) whose recorded adapter stack contains run_id."""
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT * FROM training_runs WHERE status NOT IN ('deleted', 'failed') "
+                "AND adapter_stack LIKE ? ORDER BY created_at ASC",
+                (f'%"{run_id}"%',),
+            ).fetchall()
+        runs = [self._row_to_run(r) for r in rows]
+        return [r for r in runs if run_id in r.adapter_stack]
+
+    def stack_member_paths(self) -> set[str]:
+        """Adapter paths of every run that is a stack member of a live run or sweep.
+
+        Live = training runs not deleted or failed, plus unfinished sweeps.
+        Cleanup routines must not remove these directories.
+        """
+        with self._conn() as con:
+            stacks = [
+                r["adapter_stack"] for r in con.execute(
+                    "SELECT adapter_stack FROM training_runs "
+                    "WHERE status NOT IN ('deleted', 'failed') AND adapter_stack != '[]'"
+                ).fetchall()
+            ] + [
+                r["adapter_stack"] for r in con.execute(
+                    "SELECT adapter_stack FROM sweeps "
+                    "WHERE status = 'running' AND adapter_stack != '[]'"
+                ).fetchall()
+            ]
+            ids = {rid for s in stacks for rid in json.loads(s or "[]")}
+            if not ids:
+                return set()
+            placeholders = ",".join("?" * len(ids))
+            rows = con.execute(
+                f"SELECT adapter_path FROM training_runs WHERE id IN ({placeholders})",
+                list(ids),
+            ).fetchall()
+        return {r["adapter_path"] for r in rows if r["adapter_path"]}
+
+    def find_running_sweeps_stacked_on(self, run_id: str) -> list[Sweep]:
+        """Unfinished sweeps whose trials are trained on top of run_id."""
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT * FROM sweeps WHERE status = 'running' AND adapter_stack LIKE ?",
+                (f'%"{run_id}"%',),
+            ).fetchall()
+        sweeps = [self._row_to_sweep(r) for r in rows]
+        return [s for s in sweeps if run_id in s.adapter_stack]
 
     # ------------------------------------------------------------------
     # training_examples
@@ -661,13 +726,14 @@ class Database:
             con.execute(
                 """
                 INSERT INTO sweeps (id, status, param_grid, total, created_at, completed_at,
-                                    scope_ids)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    scope_ids, stack_depth, adapter_stack)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sweep.id, sweep.status, json.dumps(sweep.param_grid),
                     sweep.total, sweep.created_at, sweep.completed_at,
                     json.dumps(sweep.scope_ids) if sweep.scope_ids is not None else None,
+                    sweep.stack_depth, json.dumps(sweep.adapter_stack),
                 ),
             )
         return sweep
@@ -702,6 +768,8 @@ class Database:
             created_at=row["created_at"],
             completed_at=row["completed_at"],
             scope_ids=json.loads(row["scope_ids"]) if row["scope_ids"] else None,
+            stack_depth=row["stack_depth"],
+            adapter_stack=json.loads(row["adapter_stack"] or "[]"),
         )
 
     # ------------------------------------------------------------------
