@@ -170,13 +170,22 @@ def build_mcp_server(
         if run.status not in ("complete", "no-pass"):
             return {"status": "error", "message": f"Version '{version_id}' cannot be loaded (status: {run.status})."}
 
+        from groundcortex.adapter_stack import AdapterStackError, check_depth, load_run_adapter
+        try:
+            check_depth(run, config)
+        except AdapterStackError as exc:
+            return {"status": "error", "message": str(exc)}
+
         current = inference_manager.get_active_version()
         if version_id == current:
             return {"status": "ok", "active_version": version_id, "previous_version": version_id, "noop": True}
 
         loaded = inference_manager.list_loaded_adapters()
         if version_id not in loaded:
-            inference_manager.load_adapter(run.adapter_path, version_id)
+            try:
+                load_run_adapter(inference_manager, run, db, config, version_id)
+            except AdapterStackError as exc:
+                return {"status": "error", "message": str(exc)}
 
         inference_manager.set_active(version_id)
         db.set_active_run(run.id)

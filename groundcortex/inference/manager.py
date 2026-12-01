@@ -367,8 +367,15 @@ class InferenceManager:
 
 
 def create_manager(config: GroundCortexConfig):
-    """Return MLXInferenceManager on macOS + use_qlora=True, InferenceManager otherwise."""
+    """Return MLXInferenceManager on macOS + use_qlora=True, InferenceManager otherwise.
+
+    Raises AdapterStackError when GROUNDCORTEX_ADAPTER_STACK_DEPTH > 0 on a
+    backend without adapter stacking (anything but MLX).
+    """
     import platform
+    if config.adapter_stack_depth > 0:
+        from groundcortex.adapter_stack import require_supported_backend
+        require_supported_backend(config)
     if config.use_qlora and platform.system() == "Darwin":
         from groundcortex.inference.mlx_manager import MLXInferenceManager
         return MLXInferenceManager(config)

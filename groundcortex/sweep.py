@@ -14,6 +14,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from groundcortex.adapter_stack import (
+    check_sweep_depth,
+    compute_stack,
+    load_run_adapter,
+    require_supported_backend,
+    resolve_stack_paths,
+    train_fn,
+)
 from groundcortex.buffer.db import Database
 from groundcortex.config import GroundCortexConfig
 from groundcortex.ingestion.file_adapter import FileAdapter
@@ -59,6 +67,11 @@ async def run_sweep(
     loop = asyncio.get_running_loop()
     generate_fn = inference_manager.generate_base if inference_manager is not None else None
     strategy = scope_strategy if scope_strategy is not None else DEFAULT_SCOPE
+    if config.adapter_stack_depth > 0:
+        require_supported_backend(config)
+    # Frozen adapters (directories, oldest first) every trial of this sweep is
+    # trained, evaluated and served on top of. Empty at stack depth 0.
+    stack_paths: list[str] = []
 
     # ------------------------------------------------------------------
     # A. Resume or start
@@ -68,6 +81,9 @@ async def run_sweep(
 
     if is_resume:
         sweep = active_sweep
+        check_sweep_depth(sweep, config)
+        if sweep.adapter_stack:
+            stack_paths = resolve_stack_paths(sweep.adapter_stack, db, "being trained")
         sweep_runs = db.get_sweep_runs(sweep.id)
         logger.info("Resuming sweep %s (%d/%d trials)", sweep.id[:8], sweep.total, sweep.total)
 
@@ -125,6 +141,17 @@ async def run_sweep(
         # ------------------------------------------------------------------
         grid = _build_grid(config)
         sweep = Sweep(param_grid=grid, total=len(grid))
+        if config.adapter_stack_depth > 0:
+            sweep.stack_depth = config.adapter_stack_depth
+            sweep.adapter_stack = compute_stack(
+                db.get_active_run(), config.adapter_stack_depth, config.model_name,
+            )
+            if sweep.adapter_stack:
+                stack_paths = resolve_stack_paths(sweep.adapter_stack, db, "being trained")
+            logger.info(
+                "Adapter stack depth %d: training on top of %d frozen adapter(s)",
+                config.adapter_stack_depth, len(sweep.adapter_stack),
+            )
 
         # Scope selection: the default strategy returns None (all pending +
         # trained); another strategy returns an explicit list of experience ids.
@@ -180,13 +207,9 @@ async def run_sweep(
     # D. Trial loop
     # ------------------------------------------------------------------
     # Snapshot the currently active adapter so we can restore it on failure.
-    prev_adapter_path: str | None = None
-    prev_version: str | None = None
+    prev_run: TrainingRun | None = None
     if inference_manager is not None and config.offload_during_training:
-        active_run = db.get_active_run()
-        if active_run is not None:
-            prev_adapter_path = active_run.adapter_path
-            prev_version = active_run.version
+        prev_run = db.get_active_run()
 
     # Per-probe quality-gate results per trial, logged for the winner.
     trial_probes: dict[str, list[dict]] = {}
@@ -209,7 +232,7 @@ async def run_sweep(
                 trainer = create_trainer(trial_config)
                 try:
                     adapter_path = await loop.run_in_executor(
-                        None, trainer.train, dataset, adapter_version
+                        None, train_fn(trainer, stack_paths), dataset, adapter_version
                     )
                 except Exception as exc:
                     logger.warning(
@@ -219,10 +242,10 @@ async def run_sweep(
                     db.update_sweep_run(sweep_run.id, status="failed", completed_at=_now())
                     if inference_manager is not None and config.offload_during_training:
                         await loop.run_in_executor(None, inference_manager.load_base)
-                        if prev_adapter_path and prev_version:
+                        if prev_run is not None and prev_run.adapter_path:
                             try:
-                                inference_manager.load_adapter(prev_adapter_path, prev_version)
-                                inference_manager.set_active(prev_version)
+                                load_run_adapter(inference_manager, prev_run, db, config)
+                                inference_manager.set_active(prev_run.version)
                             except Exception:
                                 pass
                     continue
@@ -250,11 +273,15 @@ async def run_sweep(
 
             if config.eval_enabled:
                 from groundcortex.evaluation.evaluator import evaluate_adapter
+                eval_args = (
+                    adapter_path, adapter_version, experience_ids,
+                    db, inference_manager, config,
+                )
+                if stack_paths:
+                    eval_args += (stack_paths,)
                 try:
                     eval_result = await loop.run_in_executor(
-                        None, evaluate_adapter,
-                        adapter_path, adapter_version, experience_ids,
-                        db, inference_manager, config,
+                        None, evaluate_adapter, *eval_args,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -324,6 +351,8 @@ async def run_sweep(
         },
         status="complete" if passed else "no-pass",
         completed_at=_now(),
+        stack_depth=sweep.stack_depth,
+        adapter_stack=list(sweep.adapter_stack),
     )
     db.create_training_run(run)
 
@@ -340,7 +369,12 @@ async def run_sweep(
         if inference_manager is not None:
             loaded = inference_manager.list_loaded_adapters()
             if version not in loaded:
-                inference_manager.load_adapter(winner.adapter_path, version)
+                if stack_paths:
+                    inference_manager.load_adapter(
+                        winner.adapter_path, version, stack_paths=stack_paths,
+                    )
+                else:
+                    inference_manager.load_adapter(winner.adapter_path, version)
             inference_manager.set_active(version)
             logger.info("Hot-swapped to adapter %s (sweep winner trial %d)", version, winner.combo_index)
 

@@ -159,6 +159,19 @@ def _cli_start(config) -> None:
 
     _cli_stop(config, quiet=True)   # restart semantics: stop first if running
 
+    # Adapter stacking pre-flight: report a depth mismatch here rather than
+    # only in the daemon's log (the daemon would refuse to start).
+    from groundcortex.adapter_stack import AdapterStackError, check_depth, require_supported_backend
+    try:
+        if config.adapter_stack_depth > 0:
+            require_supported_backend(config)
+        active = Database(config.buffer_db).get_active_run()
+        if active and active.status == "complete":
+            check_depth(active, config)
+    except AdapterStackError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
     log_file = _log_file(config)
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -326,6 +339,11 @@ def _cli_clean(config) -> None:
             con.execute("UPDATE sweeps SET status = 'failed' WHERE status = 'running'")
             sweeps_failed = len(rows)
 
+    # Adapter dirs still needed as a frozen stack member of a live adapter are
+    # never removed (always empty at GROUNDCORTEX_ADAPTER_STACK_DEPTH=0).
+    protected = db.stack_member_paths()
+    kept_for_stack: list[str] = []
+
     # Remove adapter dirs for failed/deleted training_runs (except active)
     dirs_removed = 0
     active_run = db.get_active_run()
@@ -336,6 +354,9 @@ def _cli_clean(config) -> None:
         ).fetchall()
     for row in rows:
         p = row["adapter_path"] if hasattr(row, "__getitem__") else row[0]
+        if p in protected:
+            kept_for_stack.append(p)
+            continue
         if p and p != active_path and Path(p).exists():
             shutil.rmtree(p, ignore_errors=True)
             dirs_removed += 1
@@ -348,6 +369,9 @@ def _cli_clean(config) -> None:
         ).fetchall()
     for row in rows:
         p = row["adapter_path"] if hasattr(row, "__getitem__") else row[0]
+        if p in protected:
+            kept_for_stack.append(p)
+            continue
         if p and Path(p).exists():
             shutil.rmtree(p, ignore_errors=True)
             sweep_dirs_removed += 1
@@ -356,6 +380,10 @@ def _cli_clean(config) -> None:
     print(f"Sweep_runs marked failed           : {sweep_runs_failed}")
     print(f"Sweeps marked failed               : {sweeps_failed}")
     print(f"Adapter dirs removed               : {dirs_removed + sweep_dirs_removed}")
+    if kept_for_stack:
+        print(f"Kept (stack members of other adapters): {len(set(kept_for_stack))}")
+        for p in sorted(set(kept_for_stack)):
+            print(f"  {p}")
 
 
 def _cli_dry_run(config) -> None:
@@ -417,6 +445,11 @@ def _cli_delete(config, version_arg: str) -> None:
             f"  python -m groundcortex --switch base",
             file=sys.stderr,
         )
+        sys.exit(1)
+    from groundcortex.adapter_stack import deletion_blockers, deletion_refusal
+    blockers = deletion_blockers(db, run)
+    if blockers:
+        print(f"Error: {deletion_refusal(run, blockers)}", file=sys.stderr)
         sys.exit(1)
     db.mark_deleted(run.id)
     try:
@@ -491,10 +524,29 @@ async def main() -> None:
     db = Database(config.buffer_db)
     db.backfill_model_name(config.model_name)
 
+    # Adapter stacking: refuse to start on an unsupported backend, or when the
+    # active adapter was trained with a different stack depth, instead of
+    # silently serving the base model.
+    from groundcortex.adapter_stack import AdapterStackError, check_depth, load_run_adapter
+    active_run = db.get_active_run()
+    try:
+        if config.adapter_stack_depth > 0:
+            from groundcortex.adapter_stack import require_supported_backend
+            require_supported_backend(config)
+        if active_run and active_run.status == "complete":
+            check_depth(active_run, config)
+    except AdapterStackError as exc:
+        logger.error("Cannot start: %s", exc)
+        raise SystemExit(f"Error: {exc}")
+
     # Clean up any runs that were interrupted by a previous crash or forced stop.
     interrupted_paths = db.cleanup_interrupted_runs()
+    protected = db.stack_member_paths() if interrupted_paths else set()
     for adapter_path in interrupted_paths:
         import shutil
+        if adapter_path in protected:
+            logger.info("Kept adapter dir (stack member of another adapter): %s", adapter_path)
+            continue
         p = Path(adapter_path)
         if p.exists():
             shutil.rmtree(p, ignore_errors=True)
@@ -511,9 +563,13 @@ async def main() -> None:
     active_run = db.get_active_run()
     if active_run and active_run.status == "complete":
         try:
-            inference_manager.load_adapter(active_run.adapter_path, active_run.version)
+            load_run_adapter(inference_manager, active_run, db, config)
             inference_manager.set_active(active_run.version)
             logger.info("Resumed active adapter: %s", active_run.version)
+        except AdapterStackError as exc:
+            # A broken adapter stack is a configuration problem: fail loudly.
+            logger.error("Cannot start: %s", exc)
+            raise SystemExit(f"Error: {exc}")
         except Exception as exc:
             logger.warning("Could not load saved adapter %s: %s", active_run.version, exc)
 

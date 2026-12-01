@@ -40,6 +40,7 @@ def _config_with_key(api_key="", model_name="test-model"):
     cfg = MagicMock()
     cfg.inference_api_key = api_key
     cfg.model_name = model_name
+    cfg.adapter_stack_depth = 0
     return cfg
 
 

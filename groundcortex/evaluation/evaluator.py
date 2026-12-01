@@ -213,17 +213,24 @@ def evaluate_adapter(
     db: "Database",
     inference_manager: "InferenceManager",
     config: "GroundCortexConfig",
+    stack_paths: list[str] | None = None,
 ) -> EvaluationResult:
     """Evaluate a just-trained adapter.
 
     Assumes the base model is already loaded in inference_manager. Loads the
     adapter, runs recall + sanity checks, then leaves the adapter loaded
     (the consolidator decides whether to keep it active or discard it).
+
+    stack_paths: the frozen adapters (oldest first) the adapter was trained on
+    top of; it is evaluated with exactly that stack underneath it.
     """
     logger.info("Evaluating adapter %s…", version)
 
     # Load adapter for evaluation
-    inference_manager.load_adapter(adapter_path, version)
+    if stack_paths:
+        inference_manager.load_adapter(adapter_path, version, stack_paths=stack_paths)
+    else:
+        inference_manager.load_adapter(adapter_path, version)
     inference_manager.set_active(version)
 
     generate_base = inference_manager.generate_base

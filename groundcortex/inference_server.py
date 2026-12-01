@@ -321,13 +321,22 @@ async def switch_adapter(req: SwitchRequest):
     if run.status not in ("complete", "no-pass"):
         raise HTTPException(409, f"Version '{version}' cannot be loaded (status: {run.status}).")
 
+    from groundcortex.adapter_stack import AdapterStackError, check_depth, load_run_adapter
+    try:
+        check_depth(run, _config)
+    except AdapterStackError as exc:
+        raise HTTPException(409, str(exc))
+
     current = _inference_manager.get_active_version()
     if version == current:
         return {"status": "ok", "active_version": version, "previous_version": version, "noop": True}
 
     loaded = _inference_manager.list_loaded_adapters()
     if version not in loaded:
-        _inference_manager.load_adapter(run.adapter_path, version)
+        try:
+            load_run_adapter(_inference_manager, run, _db, _config, version)
+        except AdapterStackError as exc:
+            raise HTTPException(409, str(exc))
 
     _inference_manager.set_active(version)
     _db.set_active_run(run.id)

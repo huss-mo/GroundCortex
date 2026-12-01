@@ -187,8 +187,15 @@ class LoRATrainer:
 
 
 def create_trainer(config: GroundCortexConfig):
-    """Return MLXTrainer on macOS + use_qlora=True, LoRATrainer otherwise."""
+    """Return MLXTrainer on macOS + use_qlora=True, LoRATrainer otherwise.
+
+    Raises AdapterStackError when GROUNDCORTEX_ADAPTER_STACK_DEPTH > 0 on a
+    backend without adapter stacking (LoRATrainer never stacks).
+    """
     import platform
+    if config.adapter_stack_depth > 0:
+        from groundcortex.adapter_stack import require_supported_backend
+        require_supported_backend(config)
     if config.use_qlora and platform.system() == "Darwin":
         from groundcortex.training.mlx_trainer import MLXTrainer
         return MLXTrainer(config)
