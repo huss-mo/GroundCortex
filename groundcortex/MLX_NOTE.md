@@ -36,12 +36,14 @@ Track: https://github.com/pytorch/ao/issues (search "MPS int4")
 
 1. Delete `groundcortex/training/mlx_trainer.py`
 2. Delete `groundcortex/inference/mlx_manager.py`
-3. Delete this file (`groundcortex/MLX_NOTE.md`)
+3. Delete this file (`groundcortex/MLX_NOTE.md`) and `groundcortex/inference/mlx_stack.py`
+   (adapter stacking is MLX-only; `adapter_stack.stacking_supported()` would then always be
+   false, so a stack depth above 0 is rejected — port stacking to PEFT first if it is needed)
 4. In `groundcortex/training/trainer.py`: delete `create_trainer()` - update
    `groundcortex/consolidator.py` back to `LoRATrainer(config)` and revert the import.
 5. In `groundcortex/inference/manager.py`: delete `create_manager()` - update
    `groundcortex/__main__.py` back to `InferenceManager(config)` and revert the import.
 6. In `groundcortex/config.py`: revert `use_qlora` comment (remove the macOS/mlx-lm line).
 7. In `pyproject.toml`: remove `mlx = ["mlx-lm"]` from `[project.optional-dependencies]`.
-8. Delete `tests/test_mlx_trainer.py` and `tests/test_mlx_manager.py`.
+8. Delete `tests/test_mlx_trainer.py`, `tests/test_mlx_manager.py` and `tests/test_mlx_stack.py`.
 9. Remove the macOS installation subsection and `use_qlora` macOS note from `DOCS.md`.

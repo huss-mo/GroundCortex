@@ -28,6 +28,7 @@ For a project overview and quick start, see [README.md](README.md).
     - [Regularization](#regularization)
     - [Example Generation](#example-generation)
     - [Training Hyperparameters](#training-hyperparameters)
+    - [Adapter Stacking](#adapter-stacking)
   - [Consolidation Controller](#consolidation-controller)
     - [Enabling the Controller](#enabling-the-controller)
     - [What a Controlled Run Does](#what-a-controlled-run-does)
@@ -391,7 +392,7 @@ When a source file changes, all its previous experiences become `superseded` reg
 
 Training scope = all experiences with status `pending` or `trained`.
 
-This means every LoRA adapter is trained on the complete current knowledge state, not just the delta. An adapter trained on version 3 of a file knows everything version 2 knew plus the new content - there is no incremental stacking. This keeps each adapter self-contained and avoids conflicts between successive training runs.
+This means every LoRA adapter is trained on the complete current knowledge state, not just the delta. An adapter trained on version 3 of a file knows everything version 2 knew plus the new content - by default there is no incremental stacking. This keeps each adapter self-contained and avoids conflicts between successive training runs. (Optional stacking on earlier adapters is described in [Adapter Stacking](#adapter-stacking).)
 
 Each `trained` experience contributes its full set of training examples to every run - the same examples it was first trained on (see [Example Generation](#example-generation)) - so knowledge from earlier runs is trained exactly as strongly as new knowledge. Held-out validation probes are never part of the training set.
 
@@ -554,7 +555,40 @@ GROUNDCORTEX_EPOCHS=[10, 15, 20]
 groundcortex --clean
 ```
 
-Removes orphaned adapter directories and marks stuck DB records as failed. The server **must be stopped** before running `--clean`. This is useful after a crash or interrupted sweep leaves partial state on disk.
+Removes orphaned adapter directories and marks stuck DB records as failed. The server **must be stopped** before running `--clean`. This is useful after a crash or interrupted sweep leaves partial state on disk. Directories of adapters that another adapter is stacked on (see [Adapter Stacking](#adapter-stacking)) are never removed; `--clean` lists them as kept.
+
+### Adapter Stacking
+
+By default (`GROUNDCORTEX_ADAPTER_STACK_DEPTH=0`) every adapter is trained, and served, over the base model only. Knowledge that is not in a run's training scope is therefore not in the new adapter.
+
+With a stack depth `d >= 1`, each new adapter is trained on top of up to the last `d` previous adapters, which are loaded underneath it **frozen** (they are not trained further). The new adapter's stack is the active adapter's own stack plus the active adapter, keeping the last `d` entries; with no active adapter the stack is empty. With depth 2:
+
+| Adapter | Trained on (stack) | Served as |
+|---|---|---|
+| A1 | *(empty)* | base + A1 |
+| A2 | A1 | base + A1 + A2 |
+| A3 | A1, A2 | base + A1 + A2 + A3 |
+| A4 | A2, A3 | base + A2 + A3 + A4 |
+
+An adapter is always loaded with exactly the stack it was trained on, so it is served the way it was trained. Each `training_runs` row records `stack_depth` (the setting used) and `adapter_stack` (the stacked run ids, oldest first). All trials of a [sweep](#hyperparameter-sweep) share the same stack, and the winner records it.
+
+```env
+GROUNDCORTEX_ADAPTER_STACK_DEPTH=1
+```
+
+**Depth must match.** An adapter can only be loaded while `GROUNDCORTEX_ADAPTER_STACK_DEPTH` equals the depth it was trained with (the recorded depth, not the length of its stack: the first adapter at depth 2 has an empty stack but still needs depth 2). This applies to every load: server startup, `--switch` / `switch_adapter`, the quality gate, and resuming an interrupted sweep. For example:
+
+```
+Adapter v4 was trained with GROUNDCORTEX_ADAPTER_STACK_DEPTH=2, but the current setting is 0. Set it back to 2, or activate an adapter trained with depth 0.
+```
+
+If the active adapter does not match the setting, the server **refuses to start** with this message rather than silently serving the base model. Set the depth back, or switch to `base` (`groundcortex --switch base` works offline) or to an adapter trained with the current depth. Existing adapters from before this setting existed are recorded as depth 0.
+
+**Stack members are protected.** Loading an adapter whose stack member is deleted or missing on disk fails with an error naming the member. `--delete` refuses to delete an adapter that is in the stack of another (non-deleted) adapter and lists the dependents; `--clean` keeps such directories.
+
+**Backend support.** Stacking is implemented on the MLX backend (macOS with `GROUNDCORTEX_USE_QLORA=true`). The stacked adapters' low-rank updates are applied as separate frozen layers; they are never merged into the quantized base weights, and base-model generation (used by the quality gate and example generation) bypasses all of them. On the PEFT backend a depth above 0 is rejected at startup.
+
+**Cost.** Each stacked adapter adds its low-rank update to every forward pass, so training and generation become slightly slower and use slightly more memory as the depth grows.
 
 ---
 
@@ -801,7 +835,7 @@ After a run whose adapter passes the quality gate and is activated, each trained
 - `interval = min(SR_MAX_INTERVAL, SR_INITIAL_INTERVAL · SR_EASE^(strength - 1))` days (`SR_INITIAL_INTERVAL` at strength 0);
 - `last_consolidated_at = now`, `next_review_at = now + interval`.
 
-A `no-pass` adapter is not served, so it changes nothing. A review falling due takes effect at the next cycle. Because every adapter trains from base on its whole scope, a due item that is already in the active adapter does not by itself cause retraining: when the selection's texts equal the active adapter's, the cycle is skipped (`scope_unchanged`).
+A `no-pass` adapter is not served, so it changes nothing. A review falling due takes effect at the next cycle. Because every adapter trains from base on its whole scope (with the default `GROUNDCORTEX_ADAPTER_STACK_DEPTH=0`), a due item that is already in the active adapter does not by itself cause retraining: when the selection's texts equal the active adapter's, the cycle is skipped (`scope_unchanged`).
 
 ### Training Scope and De-consolidation
 
@@ -1003,7 +1037,7 @@ Returns:
 | `previous_version` | string or null | The previously active version - only present when `status="ok"` |
 | `message` | string | Error description - only present when `status="error"`. For `no-pass` adapters includes recall and sanity percentages. |
 
-Common error conditions: version not found; version exists but status is not `complete` or `no-pass`; index out of range; training is currently in progress (when `OFFLOAD_DURING_TRAINING=true`, the model is temporarily unloaded and cannot load a new adapter); adapter has `no-pass` status and `force` is `false`; adapter was trained on a different base model (HTTP 409 / `status="error"` - `force` does not override this, as LoRA weight tensors are architecture-specific and physically cannot load across different base models).
+Common error conditions: version not found; version exists but status is not `complete` or `no-pass`; index out of range; adapter was trained with a different `GROUNDCORTEX_ADAPTER_STACK_DEPTH`, or one of its stacked adapters is missing (HTTP 409 / `status="error"`, see [Adapter Stacking](#adapter-stacking)); training is currently in progress (when `OFFLOAD_DURING_TRAINING=true`, the model is temporarily unloaded and cannot load a new adapter); adapter has `no-pass` status and `force` is `false`; adapter was trained on a different base model (HTTP 409 / `status="error"` - `force` does not override this, as LoRA weight tensors are architecture-specific and physically cannot load across different base models).
 
 ### Controlling Tool Exposure
 
@@ -1254,9 +1288,9 @@ Field validators handle comma-separated list parsing for `source_paths`, `remote
 |---|---|
 | `source_files` | Tracks each source by path/URL with SHA-256 hash and last-seen timestamp |
 | `experiences` | One row per parsed section per ingestion snapshot; status: `pending` / `trained` / `superseded`; `chunk_uid` = text identity of the section body |
-| `training_runs` | One row per LoRA adapter; records version, trigger, hyperparams, metrics, status, model_name (base model the adapter was trained on), and which adapter is active |
+| `training_runs` | One row per LoRA adapter; records version, trigger, hyperparams, metrics, status, model_name (base model the adapter was trained on), `stack_depth` / `adapter_stack` (see [Adapter Stacking](#adapter-stacking)), and which adapter is active |
 | `training_examples` | Every Q&A example used by a run, linked to its experience and run: the training rows of each run (reused rows are re-saved under the new run's id) and each experience's held-out validation probe (`variant = "validation"`) |
-| `sweeps` / `sweep_runs` | One row per consolidation run's hyperparameter sweep and per trial; `sweeps.scope_ids` holds an explicit training scope (`NULL` = default scope) |
+| `sweeps` / `sweep_runs` | One row per consolidation run's hyperparameter sweep and per trial; `sweeps.scope_ids` holds an explicit training scope (`NULL` = default scope); `sweeps.stack_depth` / `sweeps.adapter_stack` hold the frozen stack shared by all trials |
 | `experience_evals` | One row per recall probe of each registered adapter (see [Quality Gate](#quality-gate)) |
 | `experience_control` | Controller decisions per experience (see [Control Metadata](#control-metadata)) |
 
@@ -1337,6 +1371,8 @@ If training raises an exception, the run is marked `"failed"`. If the model was 
 - `is_training` / `is_ready` properties - queried by the inference server and MCP server to return appropriate 503 responses.
 
 Multiple adapters can be loaded simultaneously (`list_loaded_adapters()`). Switching between them with `set_active()` does not require reloading from disk.
+
+`MLXInferenceManager` (macOS + `use_qlora=true`) has the same interface. Its `load_adapter()` also takes `stack_paths` for [Adapter Stacking](#adapter-stacking): the stacked adapters' low-rank updates are attached as frozen `FrozenLoRAStack` layers (`inference/mlx_stack.py`) underneath the adapter's own LoRA, whenever that adapter is active. `generate_base()` and `unload_adapter()` bypass them too. The MLX trainer uses the same layers to train a new adapter on top of its stack.
 
 #### `inference_server.py` - FastAPI Inference Server
 
@@ -1489,6 +1525,7 @@ All settings use the `GROUNDCORTEX_` prefix. The config template is seeded to `~
 | `GROUNDCORTEX_EVAL_MAX_PROBES` | Maximum number of held-out validation examples to evaluate (sampled from the full set). Caps evaluation time for large training sets. | `20` |
 | `GROUNDCORTEX_JUDGE_MODE` | How recall probes are judged when the answer is not a verbatim or full content-word match. `strict`: the base model is asked only when the response contains at least half of the expected answer's significant words, and is asked whether the response states the expected answer. `lenient`: the base model is always asked whether the answers are similar - the behaviour of earlier releases, which may overstate recall. Any other value is rejected at startup. See [Quality gate](#quality-gate). | `strict` |
 | `GROUNDCORTEX_USE_QLORA` | Enable 4-bit quantized LoRA. **CUDA**: uses torchao `Int4WeightOnlyConfig` (tinygemm kernels). **macOS / Apple Silicon**: auto-routes to mlx-lm when `use_qlora=true` and the `.[mlx]` extra is installed - see [macOS (Apple Silicon) - 4-bit QLoRA](#macos-apple-silicon--4-bit-qlora). **CPU / MPS without mlx-lm**: fp16 fallback (no quantization, gradient checkpointing still enabled). | `false` |
+| `GROUNDCORTEX_ADAPTER_STACK_DEPTH` | Number of previous adapters each new adapter is trained (and served) on top of, frozen. `0` = train and serve over the base model only. An adapter can only be loaded while this equals the depth it was trained with. MLX backend only. See [Adapter Stacking](#adapter-stacking). | `0` |
 | `GROUNDCORTEX_NUM_LORA_LAYERS` | Number of top model layers to apply LoRA to. `0` = all layers. Limiting this has two effects: (1) **OOM prevention** - large MoE models create `O(n_experts × rank)` trainable parameters per layer; Adam's optimizer state can exceed available device memory when all layers are targeted; (2) **overfitting prevention** - with small training datasets, fewer trainable parameters prevents the model from fully memorizing training examples, which preserves general capabilities. | `0` |
 
 **Ingestion Sources**
@@ -1691,6 +1728,14 @@ required.
 ```bash
 groundcortex --switch base
 groundcortex --delete v1
+```
+
+**Refuses to delete an adapter that another adapter is stacked on** (see
+[Adapter Stacking](#adapter-stacking)). The error lists the adapters that depend on it; delete
+those first:
+
+```
+Error: Adapter v2 is part of the adapter stack of: v3. Delete those adapters first.
 ```
 
 Deleted adapters are excluded from negative index resolution, so `-1` always refers to the latest
