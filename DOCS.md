@@ -453,7 +453,16 @@ and run through the adapter. Each answer is scored by a 3-tier judge:
 
 1. Verbatim substring match - cheapest, no model call.
 2. Content-word coverage - all significant words from the expected answer appear in the response.
-3. LLM fallback - the base model is asked whether the two answers are equivalent (yes/no).
+3. LLM fallback - the base model is asked a yes/no question about the response. How this
+   tier behaves depends on `JUDGE_MODE`:
+   - `strict` (default) - the base model is consulted only when the response already contains
+     at least half of the expected answer's significant words; otherwise the probe fails without
+     a model call. The base model is asked whether the response states the expected answer, and
+     to answer no if it gives a different value, name, number or place.
+   - `lenient` - the base model is always consulted and asked whether the two answers convey
+     equivalent or similar information. This is the behaviour of earlier releases. Small base
+     models tend to answer yes even to wrong answers, so `lenient` can overstate `recall_pct`
+     and let adapters through the quality gate that do not actually recall the facts.
 
 `recall_pct = passed / total_probes`. Passes when `recall_pct ≥ EVAL_VALIDATION_THRESHOLD`.
 
@@ -485,7 +494,7 @@ adapter that is registered for a run is logged to the `experience_evals` table:
 | `run_id` | `training_runs.id` of the adapter that was evaluated |
 | `experience_id` | Experience the probe belongs to |
 | `probe_variant` | Variant of the probe example (`validation`) |
-| `passed` | Verdict of the 3-tier judge (0/1) |
+| `passed` | Verdict of the 3-tier judge (0/1), under the configured `JUDGE_MODE` |
 | `score` | Graded recall: `1.0` for a verbatim match, else the fraction of the expected answer's content words found in the response |
 | `ts` | ISO 8601 UTC time the row was written |
 
@@ -1478,6 +1487,7 @@ All settings use the `GROUNDCORTEX_` prefix. The config template is seeded to `~
 | `GROUNDCORTEX_EVAL_VALIDATION_THRESHOLD` | Minimum fraction (0.0–1.0) of held-out recall probes that must pass for the adapter to be accepted. | `0.6` |
 | `GROUNDCORTEX_EVAL_SANITY_THRESHOLD` | Minimum normalised LLM-as-judge score (0.0–1.0) vs base model on general-knowledge questions. The raw 1–5 judge score is divided by 5 before comparison. | `0.6` |
 | `GROUNDCORTEX_EVAL_MAX_PROBES` | Maximum number of held-out validation examples to evaluate (sampled from the full set). Caps evaluation time for large training sets. | `20` |
+| `GROUNDCORTEX_JUDGE_MODE` | How recall probes are judged when the answer is not a verbatim or full content-word match. `strict`: the base model is asked only when the response contains at least half of the expected answer's significant words, and is asked whether the response states the expected answer. `lenient`: the base model is always asked whether the answers are similar - the behaviour of earlier releases, which may overstate recall. Any other value is rejected at startup. See [Quality gate](#quality-gate). | `strict` |
 | `GROUNDCORTEX_USE_QLORA` | Enable 4-bit quantized LoRA. **CUDA**: uses torchao `Int4WeightOnlyConfig` (tinygemm kernels). **macOS / Apple Silicon**: auto-routes to mlx-lm when `use_qlora=true` and the `.[mlx]` extra is installed - see [macOS (Apple Silicon) - 4-bit QLoRA](#macos-apple-silicon--4-bit-qlora). **CPU / MPS without mlx-lm**: fp16 fallback (no quantization, gradient checkpointing still enabled). | `false` |
 | `GROUNDCORTEX_NUM_LORA_LAYERS` | Number of top model layers to apply LoRA to. `0` = all layers. Limiting this has two effects: (1) **OOM prevention** - large MoE models create `O(n_experts × rank)` trainable parameters per layer; Adam's optimizer state can exceed available device memory when all layers are targeted; (2) **overfitting prevention** - with small training datasets, fewer trainable parameters prevents the model from fully memorizing training examples, which preserves general capabilities. | `0` |
 

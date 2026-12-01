@@ -31,11 +31,12 @@ def _val_example(question="What is X?", answer="X is Y.") -> TrainingExample:
     )
 
 
-def _cfg(validation_threshold=0.6, sanity_threshold=0.6, max_probes=20):
+def _cfg(validation_threshold=0.6, sanity_threshold=0.6, max_probes=20, judge_mode="strict"):
     cfg = MagicMock()
     cfg.eval_validation_threshold = validation_threshold
     cfg.eval_sanity_threshold = sanity_threshold
     cfg.eval_max_probes = max_probes
+    cfg.judge_mode = judge_mode
     return cfg
 
 
@@ -67,21 +68,108 @@ class TestJudgeAnswer:
         # "Paris" and "capital" are content words (len>=3, non-stopword) of "Paris is the capital"
         assert _judge_answer("Q?", "Paris is the capital", "The capital city is Paris", lambda m, n: "no") is True
 
-    def test_llm_returns_yes_passes(self):
-        assert _judge_answer("Q?", "blue", "azure", lambda m, n: "yes that is correct") is True
+    def test_llm_returns_yes_passes_lenient(self):
+        assert _judge_answer("Q?", "blue", "azure", lambda m, n: "yes that is correct",
+                             mode="lenient") is True
 
     def test_llm_returns_no_fails(self):
-        assert _judge_answer("Q?", "blue", "completely unrelated answer", lambda m, n: "no") is False
+        assert _judge_answer("Q?", "blue", "completely unrelated answer", lambda m, n: "no",
+                             mode="lenient") is False
 
     def test_llm_exception_fails(self):
         def bad_fn(m, n):
             raise RuntimeError("boom")
-        assert _judge_answer("Q?", "xyz", "abc", bad_fn) is False
+        assert _judge_answer("Q?", "xyz", "abc", bad_fn, mode="lenient") is False
 
     def test_short_stopwords_only_expected_falls_through_to_llm(self):
         # "is it" has no content words (len<3 or stopword) → tier 2 skipped; LLM returns no
-        result = _judge_answer("Q?", "is it", "no match here", lambda m, n: "no")
+        result = _judge_answer("Q?", "is it", "no match here", lambda m, n: "no", mode="lenient")
         assert result is False
+
+
+class _RecordingJudge:
+    """Fake base-model judge: records prompts, always returns ``reply``."""
+
+    def __init__(self, reply="yes"):
+        self.reply = reply
+        self.prompts: list[str] = []
+
+    def __call__(self, messages, max_tokens):
+        self.prompts.append(messages[0]["content"])
+        return self.reply
+
+
+_LENIENT_PROMPT = (
+    "Question: Where is Velmora Labs based?\n"
+    "Expected answer: Lyndmar\n"
+    "Model response: Velmora Labs is based in Paris\n\n"
+    "Do the expected answer and the model response convey equivalent or similar "
+    "information? Reply with a single word: yes or no."
+)
+
+
+class TestJudgeMode:
+    def test_default_mode_is_strict(self):
+        judge = _RecordingJudge("yes")
+        assert _judge_answer("Where is Velmora Labs based?", "Lyndmar",
+                             "Velmora Labs is based in Paris", judge) is False
+        assert judge.prompts == []
+
+    def test_strict_rejects_wrong_answer_without_calling_judge(self):
+        judge = _RecordingJudge("yes")
+        ok = _judge_answer("Where is Velmora Labs based?", "Lyndmar",
+                           "Velmora Labs is based in Paris", judge, mode="strict")
+        assert ok is False
+        assert judge.prompts == []
+
+    def test_strict_below_half_coverage_skips_judge(self):
+        # 1 of 4 content words present (coverage 0.25 < 0.5)
+        judge = _RecordingJudge("yes")
+        ok = _judge_answer("Q?", "Mira leads Lyndmar operations", "Mira is on holiday", judge,
+                           mode="strict")
+        assert ok is False
+        assert judge.prompts == []
+
+    def test_strict_partial_coverage_consults_judge(self):
+        # 2 of 4 content words present (coverage 0.5) -> judge consulted
+        judge = _RecordingJudge("yes")
+        ok = _judge_answer("Who runs the lab?", "Mira Okafor runs Lyndmar",
+                           "It is run by Mira, at Lyndmar", judge, mode="strict")
+        assert ok is True
+        assert len(judge.prompts) == 1
+        assert "Does the model response state the expected answer?" in judge.prompts[0]
+        assert "equivalent or similar" not in judge.prompts[0]
+
+    def test_strict_partial_coverage_judge_no_fails(self):
+        judge = _RecordingJudge("no")
+        assert _judge_answer("Who runs the lab?", "Mira Okafor runs Lyndmar",
+                             "It is run by Mira, at Lyndmar", judge, mode="strict") is False
+        assert len(judge.prompts) == 1
+
+    def test_strict_tiers_1_and_2_unchanged(self):
+        judge = _RecordingJudge("no")
+        assert _judge_answer("Q?", "X is Y.", "The answer is: X is Y.", judge, mode="strict") is True
+        assert _judge_answer("Q?", "Paris is the capital", "The capital city is Paris", judge,
+                             mode="strict") is True
+        assert judge.prompts == []
+
+    def test_strict_judge_exception_fails(self):
+        def bad_fn(m, n):
+            raise RuntimeError("boom")
+        assert _judge_answer("Q?", "Mira Okafor runs Lyndmar", "Mira at Lyndmar", bad_fn,
+                             mode="strict") is False
+
+    def test_lenient_calls_judge_with_old_prompt(self):
+        judge = _RecordingJudge("yes")
+        ok = _judge_answer("Where is Velmora Labs based?", "Lyndmar",
+                           "Velmora Labs is based in Paris", judge, mode="lenient")
+        assert ok is True  # pre-strict behaviour: accepted on the model's say-so
+        assert judge.prompts == [_LENIENT_PROMPT]
+
+    def test_lenient_judge_no_fails(self):
+        judge = _RecordingJudge("no")
+        assert _judge_answer("Q?", "blue", "azure", judge, mode="lenient") is False
+        assert len(judge.prompts) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -255,3 +343,26 @@ class TestEvaluateAdapter:
         with patch("groundcortex.evaluation.evaluator._REGULARIZATION_PATH", mock_path):
             result = evaluate_adapter("/fake/path", "v1", ["exp-1"], db, manager, cfg)
         assert result.probe_count == 3
+
+
+class TestEvaluateAdapterJudgeMode:
+    def _run(self, judge_mode):
+        examples = [_val_example("Where is Velmora Labs based?", "Lyndmar")]
+        db = _db(examples)
+        manager = _manager(generate_response="Velmora Labs is based in Paris",
+                           generate_base_response="yes")
+        cfg = _cfg(judge_mode=judge_mode)
+        mock_path = MagicMock()
+        mock_path.read_text.return_value = "[]"
+        with patch("groundcortex.evaluation.evaluator._REGULARIZATION_PATH", mock_path):
+            return evaluate_adapter("/fake/path", "v1", ["exp-1"], db, manager, cfg), manager
+
+    def test_strict_config_rejects_wrong_answer(self):
+        result, manager = self._run("strict")
+        assert result.recall_pct == pytest.approx(0.0)
+        manager.generate_base.assert_not_called()
+
+    def test_lenient_config_reproduces_old_acceptance(self):
+        result, manager = self._run("lenient")
+        assert result.recall_pct == pytest.approx(1.0)
+        manager.generate_base.assert_called_once()

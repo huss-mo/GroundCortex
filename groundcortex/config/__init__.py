@@ -139,6 +139,12 @@ class GroundCortexConfig(BaseSettings):
     eval_validation_threshold: float = 0.6   # fraction of held-out probes that must pass
     eval_sanity_threshold: float = 0.6       # normalized 1-5 judge score (÷5) must meet this
     eval_max_probes: int = 20                # cap on validation probes for large training sets
+    # Recall-probe judge. "strict": the base-model fallback (tier 3) is consulted only
+    # when the response already contains at least half of the expected answer's content
+    # words, and it is asked whether the response states the expected answer.
+    # "lenient": the pre-strict behaviour (tier 3 always consulted, asked whether the two
+    # answers convey similar information); may overstate recall with small base models.
+    judge_mode: Literal["strict", "lenient"] = "strict"
 
     # Number of top model layers to apply LoRA to. 0 = all layers.
     # Limits trainable parameter count, which has two effects:
@@ -214,6 +220,13 @@ class GroundCortexConfig(BaseSettings):
     @classmethod
     def parse_int_list_fields(cls, v: object) -> list[int]:
         return _parse_int_list(v)
+
+    @field_validator("judge_mode", mode="before")
+    @classmethod
+    def normalize_judge_mode(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
 
     @field_validator("paragraph_splitter", mode="before")
     @classmethod

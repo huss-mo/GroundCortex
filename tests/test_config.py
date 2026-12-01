@@ -178,3 +178,26 @@ class TestSweepableParams:
         trial = cfg.for_trial({"rank": 16})
         assert trial.model_name == cfg.model_name
         assert trial.epochs == cfg.epochs
+
+
+class TestJudgeMode:
+    def test_default_is_strict(self, tmp_path):
+        assert _cfg(tmp_path).judge_mode == "strict"
+
+    def test_lenient_accepted(self, tmp_path):
+        assert _cfg(tmp_path, judge_mode="lenient").judge_mode == "lenient"
+
+    def test_env_var_sets_mode_case_insensitive(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GROUNDCORTEX_JUDGE_MODE", " Lenient ")
+        assert _cfg(tmp_path).judge_mode == "lenient"
+
+    def test_invalid_value_rejected(self, tmp_path):
+        from pydantic import ValidationError
+        with pytest.raises(ValidationError):
+            _cfg(tmp_path, judge_mode="loose")
+
+    def test_invalid_env_value_rejected(self, tmp_path, monkeypatch):
+        from pydantic import ValidationError
+        monkeypatch.setenv("GROUNDCORTEX_JUDGE_MODE", "sometimes")
+        with pytest.raises(ValidationError):
+            _cfg(tmp_path)

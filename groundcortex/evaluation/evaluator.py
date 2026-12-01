@@ -41,6 +41,9 @@ _STOPWORDS = frozenset({
 
 GenerateFn = Callable[[list[dict], int], str]
 
+# Minimum content-word coverage before the strict judge consults the model.
+_STRICT_MIN_COVERAGE = 0.5
+
 
 @dataclass
 class EvaluationResult:
@@ -82,12 +85,21 @@ def _judge_answer(
     expected: str,
     response: str,
     generate_base_fn: GenerateFn,
+    mode: str = "strict",
 ) -> bool:
     """3-tier judge mirroring examples/hypothesis.py.
 
     Tier 1: verbatim substring  (cheapest)
     Tier 2: content-word coverage
     Tier 3: LLM fallback asking base model yes/no
+
+    ``mode`` (config ``judge_mode``):
+      - "strict": tier 3 runs only when the response already contains at least
+        half of the expected answer's content words (otherwise the answer fails
+        without a model call), and asks whether the response states the expected
+        answer.
+      - "lenient": tier 3 always runs and asks whether the two answers convey
+        equivalent or similar information (the pre-strict behaviour).
     """
     resp_lower = response.lower()
     exp_lower = expected.lower()
@@ -101,7 +113,45 @@ def _judge_answer(
     if words and all(w in resp_lower for w in words):
         return True
 
-    # Tier 3 - LLM fallback
+    if mode == "lenient":
+        return _judge_tier3_lenient(question, expected, response, generate_base_fn)
+
+    # Strict: tier 3 only on partial coverage.
+    if _coverage_score(expected, response) < _STRICT_MIN_COVERAGE:
+        return False
+    return _judge_tier3_strict(question, expected, response, generate_base_fn)
+
+
+def _judge_tier3_strict(
+    question: str,
+    expected: str,
+    response: str,
+    generate_base_fn: GenerateFn,
+) -> bool:
+    try:
+        prompt = (
+            f"Question: {question}\n"
+            f"Expected answer: {expected}\n"
+            f"Model response: {response}\n\n"
+            "Does the model response state the expected answer? If it gives a different "
+            "value, name, number or place, answer no. Reply with a single word: yes or no."
+        )
+        judge_response = generate_base_fn(
+            [{"role": "user", "content": prompt}], 16
+        ).strip().lower()
+        return judge_response.startswith("yes")
+    except Exception as exc:
+        logger.debug("LLM judge fallback failed: %s", exc)
+        return False
+
+
+def _judge_tier3_lenient(
+    question: str,
+    expected: str,
+    response: str,
+    generate_base_fn: GenerateFn,
+) -> bool:
+    # Pre-strict tier 3, kept verbatim for judge_mode=lenient.
     try:
         prompt = (
             f"Question: {question}\n"
@@ -207,7 +257,10 @@ def evaluate_adapter(
             except Exception as exc:
                 logger.debug("Generate failed during recall probe: %s", exc)
                 response = ""
-            ok = _judge_answer(question, expected, response, generate_base)
+            ok = _judge_answer(
+                question, expected, response, generate_base,
+                mode=getattr(config, "judge_mode", "strict"),
+            )
             if ok:
                 passed_recall += 1
             probes.append({
