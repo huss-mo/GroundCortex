@@ -106,6 +106,9 @@ class MLXInferenceManager:
             from mlx_lm.tuner.utils import load_adapters
             load_adapters(self._model, adapter_path)
             self._lora_applied = True
+            # load_adapters() creates the LoRA layers in training mode, which
+            # leaves their dropout active; serve in eval mode.
+            self._model.eval()
         self._adapter_paths[version_id] = adapter_path
         self._active_version = version_id
         logger.info("MLX adapter %s loaded.", version_id)
@@ -214,6 +217,9 @@ class MLXInferenceManager:
         adapter_path = self._adapter_paths[version_id]
         self._swap_weights(adapter_path)
         self._apply_stack(self._adapter_stacks.get(version_id, []))
+        # LoRA and FrozenLoRAStack modules are created in training mode
+        # (load_adapters() above, attach_stack() here); serve in eval mode.
+        self._model.eval()
         scale = self._adapter_scale(adapter_path)
         for m in _iter_lora_layers(self._model):
             m.scale = scale

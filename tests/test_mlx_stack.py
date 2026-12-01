@@ -57,7 +57,7 @@ def _model():
     return m
 
 
-def _write_adapter(path, seed, scale=2.0, layers=(0, 1)):
+def _write_adapter(path, seed, scale=2.0, layers=(0, 1), dropout=0.0):
     path.mkdir(parents=True, exist_ok=True)
     mx.random.seed(seed)
     weights = {}
@@ -67,7 +67,7 @@ def _write_adapter(path, seed, scale=2.0, layers=(0, 1)):
     mx.save_safetensors(str(path / "adapters.safetensors"), weights)
     (path / "adapter_config.json").write_text(json.dumps({
         "fine_tune_type": "lora", "num_layers": len(layers),
-        "lora_parameters": {"rank": RANK, "dropout": 0.0, "scale": scale},
+        "lora_parameters": {"rank": RANK, "dropout": dropout, "scale": scale},
     }))
     return str(path), weights
 
@@ -329,6 +329,61 @@ def test_manager_unstacked_scale_from_alpha_and_rank(config, tmp_path):
     mgr.unload_adapter()
     mgr.load_adapter(p2, "v2")
     assert _close(mgr._model(x), _reference(ref, x, [(w2, 8.0 / RANK)]))
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Served adapters run in eval mode (LoRA dropout off)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _eval_model():
+    """Tiny model in eval mode, as mlx_lm.load() returns it."""
+    m = _model()
+    m.eval()
+    return m
+
+
+def _iter_lora(model):
+    return [m for _, m in model.named_modules() if isinstance(m, LoRALinear)]
+
+
+def _assert_eval_and_deterministic(mgr):
+    x = mx.random.normal((64, DIM))
+    assert all(not m.training for _, m in mgr._model.named_modules())
+    first, second = mgr._model(x), mgr._model(x)
+    assert mx.array_equal(first, second).item()
+
+
+def test_manager_unstacked_serves_in_eval_mode(config, tmp_path):
+    """Depth 0: an adapter trained with dropout is served without it."""
+    p1, _ = _write_adapter(tmp_path / "a1", seed=1, dropout=0.1)
+    p2, _ = _write_adapter(tmp_path / "a2", seed=2, dropout=0.1)
+    mgr = _manager(config, _eval_model())
+    mgr.load_adapter(p1, "v1")
+    assert _iter_lora(mgr._model)
+    _assert_eval_and_deterministic(mgr)
+    mgr.load_adapter(p2, "v2")
+    _assert_eval_and_deterministic(mgr)
+    mgr.unload_adapter()
+    _assert_eval_and_deterministic(mgr)
+    mgr.set_active("v1")
+    _assert_eval_and_deterministic(mgr)
+
+
+def test_manager_stacked_serves_in_eval_mode(config, tmp_path):
+    """Stacked: first load on a stack, hot-swap and reactivation stay in eval mode."""
+    p1, _ = _write_adapter(tmp_path / "a1", seed=1, dropout=0.1)
+    p2, _ = _write_adapter(tmp_path / "a2", seed=2, dropout=0.1)
+    p3, _ = _write_adapter(tmp_path / "a3", seed=3, dropout=0.1)
+    mgr = _manager(config, _eval_model())
+    mgr.load_adapter(p2, "v2", stack_paths=[p1])      # LoRA structure created here
+    assert _iter_lora(mgr._model) and list(iter_stack_layers(mgr._model))
+    _assert_eval_and_deterministic(mgr)
+    mgr.load_adapter(p3, "v3", stack_paths=[p1, p2])
+    _assert_eval_and_deterministic(mgr)
+    mgr.unload_adapter()
+    _assert_eval_and_deterministic(mgr)
+    mgr.set_active("v2")
+    _assert_eval_and_deterministic(mgr)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
