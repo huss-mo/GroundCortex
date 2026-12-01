@@ -30,7 +30,6 @@ For a project overview and quick start, see [README.md](README.md).
     - [Training Hyperparameters](#training-hyperparameters)
   - [Consolidation Controller](#consolidation-controller)
     - [Enabling the Controller](#enabling-the-controller)
-    - [Recommended Memory-Cortex Setup](#recommended-memory-cortex-setup)
     - [What a Controlled Run Does](#what-a-controlled-run-does)
     - [Usage Feed Contract](#usage-feed-contract)
     - [Chunk Identity and Fingerprint](#chunk-identity-and-fingerprint)
@@ -597,31 +596,6 @@ The controller settings form their own group: every variable starts with `GROUND
 
 The training hyperparameters are not affected by the controller.
 
-### Recommended Memory-Cortex Setup
-
-When GroundMemory is the fast store, this configuration gives the controller per-fact signals:
-
-```env
-# GroundMemory (.env)
-GROUNDMEMORY_SIGNALS__ENABLED=true
-GROUNDMEMORY_MUTABLE_TIERS=["MEMORY.md","USER.md","AGENTS.md","RELATIONS.md"]
-GROUNDMEMORY_CHUNKING__OVERLAP=0
-
-# GroundCortex (.env)
-GROUNDCORTEX_CONTROLLER__CHUNK_OVERLAP=0
-```
-
-- **`MEMORY.md` mutable** - facts are revised by editing them in place instead of appending corrections, so a revision replaces the old text and the controller sees it as an edit ([Maturation and Volatility](#maturation-and-volatility)).
-- **Chunk overlap 0** - each memory entry (one timestamped heading + its text) becomes its own search chunk, with no text carried in from the entry before it. That gives:
-  - **per-fact chunk identity** - a chunk's `chunk_uid` depends only on its own entry;
-  - **edits don't disturb neighbours** - editing an entry changes only that entry's chunk, so the other entries keep their identities and retrieval counts;
-  - **search hits land on the fact's own chunk** - a query about a fact returns the chunk that holds it, not a later chunk that repeats it as carry, so usage is credited to the right experience.
-- **Matching replica** - `CHUNK_OVERLAP` must equal GroundMemory's overlap, otherwise the [fingerprint gate](#chunk-identity-and-fingerprint) stays closed. The 400/0 fingerprint is in the table there.
-
-Trade-off: with overlap 0, a section longer than `CHUNK_TOKENS` is split into chunks that carry no context from the previous chunk, so a search hit on the second half of a long entry lacks its first half. Memory entries are usually far shorter than 400 tokens.
-
-After changing GroundMemory's chunking, re-index it (`groundmemory --sync`) and rebuild the feed (`groundmemory --build-signals`) so its stored chunks and fingerprint use the new setting.
-
 ### What a Controlled Run Does
 
 The controller plugs into the run at a single point - after ingestion, before the training dataset is built. Ingestion, example generation, training, the quality gate and the hot-swap are unchanged. For each run:
@@ -711,7 +685,7 @@ uids = [chunk_uid(c) for c in replica_chunks(REFERENCE_DOCUMENT, tokens, overlap
 chunk_fingerprint = hashlib.sha256(json.dumps(uids, separators=(",", ":")).encode("utf-8")).hexdigest()
 ```
 
-Values for the default parameters (`CHUNK_TOKENS=400`, `CHUNK_OVERLAP=80`) and for the [recommended memory-cortex setup](#recommended-memory-cortex-setup) (`CHUNK_OVERLAP=0`):
+Values for `CHUNK_TOKENS=400` with the default overlap (`CHUNK_OVERLAP=80`) and with no overlap (`CHUNK_OVERLAP=0`):
 
 | `CHUNK_TOKENS` / `CHUNK_OVERLAP` | `CHUNK_TOKENIZER` | Chunks | `chunk_fingerprint` |
 |---|---|---|---|
@@ -721,6 +695,8 @@ Values for the default parameters (`CHUNK_TOKENS=400`, `CHUNK_OVERLAP=80`) and f
 | 400 / 0 | `tiktoken` (cl100k_base) | 6 | `d72c3754a8eddb77394729b053b7b08b6e05bbc4a0cade23aee93e41ec042bd9` |
 
 GroundMemory's Docker image counts tokens with `len4` (it has no `tiktoken`); a `pip install "groundmemory[local]"` uses cl100k_base. Set `CHUNK_TOKENIZER` to match, and `CHUNK_TOKENS` / `CHUNK_OVERLAP` to the fast store's chunking settings.
+
+After changing GroundMemory's chunking settings, re-index it (`groundmemory --sync`) and rebuild the feed (`groundmemory --build-signals`) so its stored chunks and `chunk_fingerprint` use the new settings, and set the controller's `CHUNK_*` values to match. Until both sides agree, the fingerprint gate stays closed.
 
 ### Replica Chunker
 
@@ -749,7 +725,7 @@ The fast store reports usage per search chunk (hundreds of tokens); GroundCortex
 
 **Usage is window-granular.** All experiences whose home is the same chunk share its usage; experiences within a window are distinguished by surprise and exactness, not by usage. A search hit on a later chunk that matched an experience's text only through the overlap carry is not credited to it.
 
-**Effect of the fast store's overlap.** With a non-zero overlap (GroundMemory's default is 80 tokens) and short entries, the carry repeats each entry in the next few chunks. Two consequences: the fast store's search often returns a later chunk that only carries the searched fact, so the fact's home chunk misses the hit; and editing one entry changes the text - and therefore the identity and the usage counters - of the following chunks that carry it, resetting their neighbours' usage. With overlap 0 neither happens; see [Recommended Memory-Cortex Setup](#recommended-memory-cortex-setup).
+**Effect of the fast store's overlap.** With a non-zero overlap (GroundMemory's default is 80 tokens), the carry repeats the end of each chunk at the start of the next, so with short entries a fact also appears in one or more later chunks. Two consequences follow: the fast store's search may return a later chunk that only carries the fact, and that hit is not credited to the fact's home chunk; and editing one entry changes the text - and therefore the `chunk_uid` and usage counters - of the later chunks that carry it, so their usage starts over. With an overlap of 0 there is no carry, and neither effect occurs.
 
 **Ephemeral.** Replica chunks and the experience → chunk mapping are rebuilt in memory on every run and discarded afterwards. They are never written to the database: they are a pure function of the current source text and the replica settings, and any stored copy would go stale when the source changes. Only the resulting decisions persist.
 
