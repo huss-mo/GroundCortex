@@ -38,6 +38,12 @@ class MLXInferenceManager:
         self._lora_applied: bool = False
         self._active_version: str | None = None
         self._is_training: bool = False
+        # Adapter stacking (GROUNDCORTEX_ADAPTER_STACK_DEPTH > 0). Stays empty /
+        # False when no adapter with a frozen stack is ever loaded, in which case
+        # every method below follows its original, unstacked path.
+        self._stacking_used: bool = False
+        self._adapter_stacks: dict[str, list[str]] = {}
+        self._delta_cache: dict[str, tuple] = {}
 
     def load_base(self) -> None:
         """Load and quantize the base model. Call once at startup."""
@@ -63,6 +69,8 @@ class MLXInferenceManager:
         self._model = model
         self._tokenizer = tokenizer
         self._lora_applied = False
+        if self._stacking_used:
+            self._reset_stacking()
         logger.info("Base model loaded (MLX).")
 
     def _swap_weights(self, adapter_path: str) -> None:
@@ -71,10 +79,21 @@ class MLXInferenceManager:
         weights_file = str(Path(adapter_path) / "adapters.safetensors")
         self._model.load_weights(weights_file, strict=False)
 
-    def load_adapter(self, adapter_path: str, version_id: str) -> None:
-        """Load a LoRA adapter and register it under version_id."""
+    def load_adapter(
+        self, adapter_path: str, version_id: str, stack_paths: list[str] | None = None,
+    ) -> None:
+        """Load a LoRA adapter and register it under version_id.
+
+        stack_paths: adapter directories (oldest first) of the frozen adapters
+        this adapter was trained on top of. They are applied underneath it,
+        unfused, whenever it is active.
+        """
         if self._model is None:
             raise RuntimeError("Call load_base() before load_adapter().")
+
+        if stack_paths or self._stacking_used:
+            self._load_adapter_stacked(adapter_path, version_id, list(stack_paths or []))
+            return
 
         logger.info("Loading MLX adapter %s from %s", version_id, adapter_path)
         if self._lora_applied:
@@ -92,6 +111,9 @@ class MLXInferenceManager:
         """Hot-swap to a previously loaded adapter."""
         if version_id not in self._adapter_paths:
             raise ValueError(f"Adapter '{version_id}' not loaded. Load it first.")
+        if self._stacking_used:
+            self._activate_stacked(version_id)
+            return
         # LoRA structure is already in place; only the weights need to change.
         # _swap_weights reloads checkpoint weights (including scales), so this
         # also re-enables adapters that were zeroed by unload_adapter().
@@ -104,8 +126,73 @@ class MLXInferenceManager:
         if self._lora_applied:
             for m in _iter_lora_layers(self._model):
                 m.scale = 0.0
+        if self._stacking_used and self._model is not None:
+            from groundcortex.inference.mlx_stack import set_stack_enabled
+            set_stack_enabled(self._model, False)
         self._active_version = None
         logger.info("MLX LoRA adapters disabled; running on base model.")
+
+    # ------------------------------------------------------------------
+    # Adapter stacking (only reached once an adapter with a stack is loaded)
+    # ------------------------------------------------------------------
+
+    def _reset_stacking(self) -> None:
+        self._stacking_used = False
+        self._adapter_stacks = {}
+        self._delta_cache = {}
+
+    @staticmethod
+    def _adapter_scale(adapter_path: str) -> float:
+        import json
+        from pathlib import Path
+        cfg = json.loads((Path(adapter_path) / "adapter_config.json").read_text(encoding="utf-8"))
+        return float(cfg["lora_parameters"]["scale"])
+
+    def _member_deltas(self, path: str) -> tuple:
+        if path not in self._delta_cache:
+            from groundcortex.inference.mlx_stack import load_lora_deltas
+            self._delta_cache[path] = load_lora_deltas(path)
+        return self._delta_cache[path]
+
+    def _apply_stack(self, stack_paths: list[str]) -> None:
+        """Replace whatever frozen stack is attached with stack_paths (may be empty)."""
+        from groundcortex.inference.mlx_stack import attach_stack, detach_stack
+        detach_stack(self._model)
+        if stack_paths:
+            attach_stack(self._model, [self._member_deltas(p) for p in stack_paths])
+
+    def _load_adapter_stacked(self, adapter_path: str, version_id: str,
+                              stack_paths: list[str]) -> None:
+        # Read the member files first so a broken stack fails before the model
+        # is touched.
+        for p in stack_paths:
+            self._member_deltas(p)
+        logger.info("Loading MLX adapter %s from %s on a stack of %d frozen adapter(s)",
+                    version_id, adapter_path, len(stack_paths))
+        if not self._lora_applied:
+            from mlx_lm.tuner.utils import load_adapters
+            self._apply_stack([])
+            load_adapters(self._model, adapter_path)
+            self._lora_applied = True
+        self._stacking_used = True
+        self._adapter_paths[version_id] = adapter_path
+        self._adapter_stacks[version_id] = list(stack_paths)
+        self._activate_stacked(version_id)
+        logger.info("MLX adapter %s loaded.", version_id)
+
+    def _activate_stacked(self, version_id: str) -> None:
+        """Serve version_id with exactly its frozen stack underneath it."""
+        from groundcortex.inference.mlx_stack import set_stack_enabled
+        adapter_path = self._adapter_paths[version_id]
+        self._swap_weights(adapter_path)
+        self._apply_stack(self._adapter_stacks.get(version_id, []))
+        scale = self._adapter_scale(adapter_path)
+        for m in _iter_lora_layers(self._model):
+            m.scale = scale
+        set_stack_enabled(self._model, True)
+        self._active_version = version_id
+        logger.info("MLX active adapter set to %s (stack of %d)",
+                    version_id, len(self._adapter_stacks.get(version_id, [])))
 
     def _build_prompt(self, messages, tools, enable_thinking: bool = False):
         template_kwargs = get_apply_chat_template_kwargs(self._config.model_name)
@@ -230,17 +317,27 @@ class MLXInferenceManager:
         saved = [(m, m.scale) for m in _iter_lora_layers(self._model)]
         for m, _ in saved:
             m.scale = 0.0
+        saved_stack = []
+        if self._stacking_used:
+            # Also bypass every frozen stacked adapter: base means base.
+            from groundcortex.inference.mlx_stack import iter_stack_layers
+            saved_stack = [(w, w.enabled) for w in iter_stack_layers(self._model)]
+            for w, _ in saved_stack:
+                w.enabled = False
         try:
             return self.generate(messages, max_new_tokens)
         finally:
             for m, scale in saved:
                 m.scale = scale
+            for w, enabled in saved_stack:
+                w.enabled = enabled
 
     def answer_nll(self, question: str, answer: str) -> float:
         """Mean per-token negative log-likelihood (nats) of answer given question.
 
-        Scores the served model (current LoRA weights, or base when no adapter is
-        active / scales are zeroed) with one forward pass. The question is wrapped
+        Scores the served model (current LoRA weights including any frozen
+        stacked adapters, or base when no adapter is active / scales are
+        zeroed) with one forward pass. The question is wrapped
         in the chat template exactly as for generation (thinking off); only the
         answer tokens are scored. Dropout is disabled for the pass and the
         module's previous training flag is restored. Nothing is trained.
@@ -279,6 +376,8 @@ class MLXInferenceManager:
         self._adapter_paths = {}
         self._active_version = None
         self._lora_applied = False
+        if self._stacking_used:
+            self._reset_stacking()
         mx.clear_cache()
         logger.info("MLX inference model offloaded from memory.")
 

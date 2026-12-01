@@ -39,6 +39,12 @@ def _mlx_train_subprocess(train_args: dict, dataset_records: list) -> None:
     if not already_quantized:
         model, _ = quantize_model(model, config={}, group_size=64, bits=4)
 
+    if train_args.get("adapter_stack"):
+        # Frozen, unfused LoRA updates of earlier adapters underneath the new
+        # one; mlx-lm then puts the single trainable LoRA on top of them.
+        from groundcortex.inference.mlx_stack import attach_stack_from_paths
+        attach_stack_from_paths(model, train_args["adapter_stack"])
+
     n_lora_layers = train_args["num_lora_layers"]
     if n_lora_layers == 0:
         n_lora_layers = len(model.layers)
@@ -88,8 +94,13 @@ class MLXTrainer:
     def __init__(self, config: GroundCortexConfig) -> None:
         self._config = config
 
-    def train(self, dataset: Dataset, version: str) -> str:
-        """Fine-tune a 4-bit quantized LoRA adapter and return its path."""
+    def train(self, dataset: Dataset, version: str,
+              stack_paths: list[str] | None = None) -> str:
+        """Fine-tune a 4-bit quantized LoRA adapter and return its path.
+
+        stack_paths: adapter directories (oldest first) loaded frozen
+        underneath the new adapter during training (adapter stacking).
+        """
         import multiprocessing as mp
         import mlx.core as mx
 
@@ -110,6 +121,8 @@ class MLXTrainer:
             "gradient_accumulation": cfg.gradient_accumulation[0],
             "num_lora_layers": cfg.num_lora_layers[0],
         }
+        if stack_paths:
+            train_args["adapter_stack"] = list(stack_paths)
 
         # Run training in a subprocess. When the subprocess exits, the OS
         # unconditionally reclaims all Metal buffers it allocated. This is
