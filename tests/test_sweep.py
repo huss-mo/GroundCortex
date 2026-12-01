@@ -446,3 +446,114 @@ class TestResume:
         # Training should NOT have been called (adapter already on disk)
         trainer_mock.return_value.train.assert_not_called()
         assert result["status"] in ("complete", "no-pass")
+
+
+# ---------------------------------------------------------------------------
+# --clean after a sweep: the promoted winner shares its trial's directory
+# ---------------------------------------------------------------------------
+
+class TestCleanAfterSweep:
+    """A winner's training run reuses the winning trial's adapter dir, which is
+    also listed in sweep_runs. --clean must keep it."""
+
+    @staticmethod
+    def _clean(cfg):
+        from groundcortex.__main__ import _cli_clean
+        with patch("groundcortex.__main__._port_open", return_value=False):
+            _cli_clean(cfg)
+
+    @staticmethod
+    def _single_trial_sweep(db, cfg, tmp_path, name):
+        from groundcortex.sweep import run_sweep
+        _add_pending(db, f"{name} fact.")
+        path = tmp_path / name
+        path.mkdir()
+        (path / "adapters.safetensors").write_bytes(b"x")
+        trainer_mock = MagicMock()
+        trainer_mock.return_value.train.return_value = str(path)
+        with _patch_ingest(0), patch("groundcortex.sweep.create_trainer", trainer_mock):
+            result = _run(run_sweep("manual", db, cfg))
+        assert result["status"] == "complete"
+        return path
+
+    def test_clean_keeps_winner_removes_losing_and_failed_trials(self, tmp_path, capsys):
+        from groundcortex.sweep import run_sweep
+        from groundcortex.evaluation.evaluator import EvaluationResult
+
+        cfg = _cfg(tmp_path, learning_rate=[1e-5, 5e-6, 1e-6], eval_enabled=True)
+        db = Database(cfg.buffer_db)
+        _add_pending(db)
+        trials = [tmp_path / f"trial_{i}" for i in range(3)]
+        for t in trials:
+            t.mkdir()
+            (t / "adapters.safetensors").write_bytes(b"x")
+
+        def fake_eval(adapter_path, *_args):
+            if adapter_path == str(trials[2]):
+                raise RuntimeError("eval crashed")       # trial 2 fails
+            r = 0.8 if adapter_path == str(trials[1]) else 0.4
+            return EvaluationResult(passed=r >= 0.6, recall_pct=r, sanity_pct=0.9,
+                                    probe_count=5, sanity_count=3)
+
+        trainer_mock = MagicMock()
+        trainer_mock.return_value.train.side_effect = [str(t) for t in trials]
+        with _patch_ingest(0), \
+             patch("groundcortex.sweep.create_trainer", trainer_mock), \
+             patch("groundcortex.evaluation.evaluator.evaluate_adapter", side_effect=fake_eval):
+            _run(run_sweep("manual", db, cfg))
+
+        active = db.get_active_run()
+        assert active is not None and active.adapter_path == str(trials[1])
+        # The sweep already removed the losing trial; simulate a leftover copy.
+        assert not trials[0].exists()
+        trials[0].mkdir()
+        assert trials[2].exists()                         # failed trial left on disk
+
+        self._clean(cfg)
+
+        assert trials[1].exists(), "--clean removed the promoted, active adapter"
+        assert not trials[0].exists()
+        assert not trials[2].exists()
+        out = capsys.readouterr().out
+        assert "Adapter dirs removed               : 2" in out
+        assert "Adapter dirs kept (trained adapters): 1" in out
+
+    def test_clean_keeps_every_trained_adapter_and_removes_deleted(self, tmp_path):
+        cfg = _cfg(tmp_path)
+        db = Database(cfg.buffer_db)
+        a1 = self._single_trial_sweep(db, cfg, tmp_path, "first")
+        a2 = self._single_trial_sweep(db, cfg, tmp_path, "second")
+        v1, v2 = db.get_run_by_version("v1"), db.get_run_by_version("v2")
+        assert v1.adapter_path == str(a1) and v2.adapter_path == str(a2)
+        assert db.get_active_run().id == v2.id
+
+        self._clean(cfg)                                  # v2 active, v1 a kept adapter
+        assert a1.exists() and a2.exists()
+
+        db.set_active_run(v1.id)                          # switch back to v1
+        db.mark_deleted(v2.id)                            # v2 deleted, dir left behind
+        self._clean(cfg)
+        assert a1.exists()
+        assert not a2.exists()
+
+    def test_clean_never_removes_active_adapter(self, tmp_path):
+        from groundcortex.pipeline.models import TrainingRun
+        cfg = _cfg(tmp_path)
+        db = Database(cfg.buffer_db)
+        a1 = self._single_trial_sweep(db, cfg, tmp_path, "first")
+        v1 = db.get_run_by_version("v1")
+        # Even a run recorded as failed keeps its dir while it is the active one.
+        db.update_training_run(v1.id, status="failed")
+        assert db.get_active_run().id == v1.id
+        self._clean(cfg)
+        assert a1.exists()
+        # A failed run that is not active is removed as before.
+        stale = tmp_path / "stale"
+        stale.mkdir()
+        db.create_training_run(TrainingRun(
+            version="v9", trigger="manual", adapter_path=str(stale),
+            model_name="test-model", status="failed",
+        ))
+        self._clean(cfg)
+        assert not stale.exists()
+        assert a1.exists()

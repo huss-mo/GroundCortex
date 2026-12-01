@@ -555,7 +555,20 @@ GROUNDCORTEX_EPOCHS=[10, 15, 20]
 groundcortex --clean
 ```
 
-Removes orphaned adapter directories and marks stuck DB records as failed. The server **must be stopped** before running `--clean`. This is useful after a crash or interrupted sweep leaves partial state on disk. Directories of adapters that another adapter is stacked on (see [Adapter Stacking](#adapter-stacking)) are never removed; `--clean` lists them as kept.
+Removes orphaned adapter directories and marks stuck DB records as failed. The server **must be stopped** before running `--clean`. This is useful after a crash or interrupted sweep leaves partial state on disk.
+
+**Marked failed:** training runs stuck in `training` or `evaluating`, sweep trials stuck in `running`, and unfinished sweeps. An unfinished sweep is therefore not resumed by a later `--train`; the next `--train` starts a new sweep.
+
+**Removed from disk:**
+- directories of `failed` and `deleted` adapters;
+- directories of sweep trials that did not become an adapter: losing trials, failed trials and trials of interrupted sweeps.
+
+**Kept on disk:**
+- the directory of every adapter that is not `failed` or `deleted` (every `complete` and `no-pass` adapter shown by `--list`). A sweep's winning trial becomes the adapter, in the same directory, so it is kept;
+- the active adapter's directory, whatever its status;
+- directories of adapters that another adapter is stacked on (see [Adapter Stacking](#adapter-stacking)), even if they are deleted. `--clean` lists them as kept.
+
+`--clean` prints the number of directories it removed and the number of trial directories it kept because they belong to an adapter.
 
 ### Adapter Stacking
 

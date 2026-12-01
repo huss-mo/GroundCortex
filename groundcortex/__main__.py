@@ -297,6 +297,11 @@ def _cli_train(config) -> None:
         sys.exit(1)
 
 
+def _path_key(p: str) -> str:
+    """Normalised form of an adapter path, for comparing DB entries."""
+    return os.path.normcase(os.path.abspath(p))
+
+
 def _cli_clean(config) -> None:
     import shutil
 
@@ -341,27 +346,42 @@ def _cli_clean(config) -> None:
 
     # Adapter dirs still needed as a frozen stack member of a live adapter are
     # never removed (always empty at GROUNDCORTEX_ADAPTER_STACK_DEPTH=0).
-    protected = db.stack_member_paths()
+    protected = {_path_key(p) for p in db.stack_member_paths()}
     kept_for_stack: list[str] = []
 
-    # Remove adapter dirs for failed/deleted training_runs (except active)
-    dirs_removed = 0
+    # Dirs of trained adapters (training runs not failed or deleted, plus the
+    # active one) are never removed. A sweep winner's training run points at
+    # the winning trial's directory, which is also listed in sweep_runs.
     active_run = db.get_active_run()
     active_path = active_run.adapter_path if active_run else None
+    in_use = {_path_key(p) for p in db.live_adapter_paths()}
+    if active_path:
+        in_use.add(_path_key(active_path))
+    kept_in_use: set[str] = set()
+
+    def _removable(p: str) -> bool:
+        key = _path_key(p)
+        if key in protected:
+            kept_for_stack.append(p)
+            return False
+        if key in in_use:
+            kept_in_use.add(key)
+            return False
+        return Path(p).exists()
+
+    # Remove adapter dirs for failed/deleted training_runs
+    dirs_removed = 0
     with db._conn() as con:
         rows = con.execute(
             "SELECT adapter_path FROM training_runs WHERE status IN ('failed', 'deleted') AND adapter_path != ''"
         ).fetchall()
     for row in rows:
         p = row["adapter_path"] if hasattr(row, "__getitem__") else row[0]
-        if p in protected:
-            kept_for_stack.append(p)
-            continue
-        if p and p != active_path and Path(p).exists():
+        if p and _removable(p):
             shutil.rmtree(p, ignore_errors=True)
             dirs_removed += 1
 
-    # Remove all sweep_run adapter dirs (always temporary)
+    # Remove sweep_run adapter dirs (losing, failed or interrupted trials)
     sweep_dirs_removed = 0
     with db._conn() as con:
         rows = con.execute(
@@ -369,10 +389,7 @@ def _cli_clean(config) -> None:
         ).fetchall()
     for row in rows:
         p = row["adapter_path"] if hasattr(row, "__getitem__") else row[0]
-        if p in protected:
-            kept_for_stack.append(p)
-            continue
-        if p and Path(p).exists():
+        if p and _removable(p):
             shutil.rmtree(p, ignore_errors=True)
             sweep_dirs_removed += 1
 
@@ -380,6 +397,8 @@ def _cli_clean(config) -> None:
     print(f"Sweep_runs marked failed           : {sweep_runs_failed}")
     print(f"Sweeps marked failed               : {sweeps_failed}")
     print(f"Adapter dirs removed               : {dirs_removed + sweep_dirs_removed}")
+    if kept_in_use:
+        print(f"Adapter dirs kept (trained adapters): {len(kept_in_use)}")
     if kept_for_stack:
         print(f"Kept (stack members of other adapters): {len(set(kept_for_stack))}")
         for p in sorted(set(kept_for_stack)):
@@ -542,10 +561,14 @@ async def main() -> None:
     # Clean up any runs that were interrupted by a previous crash or forced stop.
     interrupted_paths = db.cleanup_interrupted_runs()
     protected = db.stack_member_paths() if interrupted_paths else set()
+    in_use = {_path_key(p) for p in db.live_adapter_paths()} if interrupted_paths else set()
     for adapter_path in interrupted_paths:
         import shutil
         if adapter_path in protected:
             logger.info("Kept adapter dir (stack member of another adapter): %s", adapter_path)
+            continue
+        if _path_key(adapter_path) in in_use:
+            logger.info("Kept adapter dir (used by another adapter): %s", adapter_path)
             continue
         p = Path(adapter_path)
         if p.exists():

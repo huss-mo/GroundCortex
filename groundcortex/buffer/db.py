@@ -642,6 +642,20 @@ class Database:
             ).fetchall()
         return {r["adapter_path"] for r in rows if r["adapter_path"]}
 
+    def live_adapter_paths(self) -> set[str]:
+        """Adapter paths of every training run that is not deleted or failed.
+
+        A sweep winner's training run reuses the winning trial's directory, so
+        these paths also appear in sweep_runs. Cleanup routines must not remove
+        them.
+        """
+        with self._conn() as con:
+            rows = con.execute(
+                "SELECT adapter_path FROM training_runs "
+                "WHERE status NOT IN ('deleted', 'failed') AND adapter_path != ''"
+            ).fetchall()
+        return {r["adapter_path"] for r in rows if r["adapter_path"]}
+
     def find_running_sweeps_stacked_on(self, run_id: str) -> list[Sweep]:
         """Unfinished sweeps whose trials are trained on top of run_id."""
         with self._conn() as con:
