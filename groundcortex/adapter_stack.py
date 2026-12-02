@@ -144,11 +144,48 @@ def load_run_adapter(
     manager.load_adapter(run.adapter_path, version, stack_paths=paths)
 
 
-def train_fn(trainer, stack_paths: list[str]):
-    """trainer.train, with the frozen stack bound when there is one."""
+def train_fn(trainer, stack_paths: list[str], anchor_examples: list[dict] | None = None):
+    """trainer.train, with the frozen stack (and stack anchors) bound when there are any.
+
+    Without anchors this is exactly the call used before stack anchoring
+    existed; anchors are only passed together with a non-empty stack.
+    """
     if not stack_paths:
         return trainer.train
+    if anchor_examples:
+        return functools.partial(
+            trainer.train, stack_paths=list(stack_paths),
+            anchor_examples=list(anchor_examples),
+        )
     return functools.partial(trainer.train, stack_paths=list(stack_paths))
+
+
+def anchor_examples(db: "Database", stack: list[str], scope_ids: list[str]) -> list[dict]:
+    """Stack-anchor examples (GROUNDCORTEX_STACK_ANCHOR_WEIGHT): one per old experience.
+
+    An old experience is one in the lineage (``experience_ids``) of a frozen
+    stack member that is not in the current training scope. Its anchor is its
+    primary training Q&A: the first training row of the most recent run that
+    trained it (``Database.get_cached_examples``, which never returns a
+    validation probe). Experiences without stored training rows are skipped.
+    Returns ``[{"messages": [...]}, ...]``, oldest stack member first.
+    """
+    scope = set(scope_ids)
+    held: list[str] = []
+    seen: set[str] = set()
+    for run_id in stack:
+        member = db.get_run_by_id(run_id)
+        if member is None:
+            continue
+        for eid in member.experience_ids:
+            if eid not in scope and eid not in seen:
+                seen.add(eid)
+                held.append(eid)
+    first: dict[str, list[dict]] = {}
+    for row in db.get_cached_examples(held):
+        if row.variant != "validation" and row.experience_id not in first:
+            first[row.experience_id] = row.messages
+    return [{"messages": first[eid]} for eid in held if eid in first]
 
 
 def deletion_blockers(db: "Database", run: "TrainingRun") -> list[str]:

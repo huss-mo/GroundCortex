@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from groundcortex.adapter_stack import (
+    anchor_examples,
     check_sweep_depth,
     compute_stack,
     load_run_adapter,
@@ -203,6 +204,23 @@ async def run_sweep(
 
     logger.info("Sweep %s: running %d trial(s)", sweep.id[:8], sweep.total)
 
+    # Stack anchoring (GROUNDCORTEX_STACK_ANCHOR_WEIGHT > 0): anchor examples of
+    # the frozen stack's experiences that are not in this run's scope. Only
+    # computed when there is a frozen stack; otherwise training is unchanged.
+    anchors: list[dict] = []
+    if config.stack_anchor_weight > 0:
+        if stack_paths:
+            anchors = anchor_examples(db, list(sweep.adapter_stack), list(experience_ids))
+            logger.info(
+                "Stack anchoring (weight %g): %d anchor example(s) from the frozen stack",
+                config.stack_anchor_weight, len(anchors),
+            )
+        else:
+            logger.info(
+                "Stack anchoring (weight %g) ignored: no frozen adapter stack",
+                config.stack_anchor_weight,
+            )
+
     # ------------------------------------------------------------------
     # D. Trial loop
     # ------------------------------------------------------------------
@@ -232,7 +250,7 @@ async def run_sweep(
                 trainer = create_trainer(trial_config)
                 try:
                     adapter_path = await loop.run_in_executor(
-                        None, train_fn(trainer, stack_paths), dataset, adapter_version
+                        None, train_fn(trainer, stack_paths, anchors), dataset, adapter_version
                     )
                 except Exception as exc:
                     logger.warning(

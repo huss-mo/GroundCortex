@@ -603,6 +603,26 @@ If the active adapter does not match the setting, the server **refuses to start*
 
 **Cost.** Each stacked adapter adds its low-rank update to every forward pass, so training and generation become slightly slower and use slightly more memory as the depth grows.
 
+#### Stack anchoring
+
+A new adapter trained on top of frozen adapters can still override what they hold: its own update is added to theirs, and training only checks the new adapter's scope. Stack anchoring (experimental, off by default) adds a penalty for changing the frozen stack's answers on knowledge outside the current scope:
+
+```env
+GROUNDCORTEX_ADAPTER_STACK_DEPTH=1
+GROUNDCORTEX_STACK_ANCHOR_WEIGHT=1
+```
+
+With a weight `w > 0` and a non-empty stack:
+
+- **Anchor examples.** One per experience in the lineage (`training_runs.experience_ids`) of a frozen stack member that is not in the current training scope. The anchor is that experience's primary training Q&A: the first training row of the most recent run that trained it. Held-out validation probes are never used. Experiences in the current scope are not anchored; they are trained as usual.
+- **Teacher.** Before training, the model is loaded as base + frozen stack (no new adapter yet) and its next-token distributions on each anchor's answer tokens are recorded once.
+- **Loss.** Every training step adds `w * KL(teacher || model)`, averaged over the answer tokens of one anchor batch, to the usual cross-entropy. Anchor batches have the training batch size and are used in a fixed cycle, one batch per step.
+- **Logs.** The training output prints `Anchor step N: KL x, CE y` for every step, and each report line reads `Iter N: Train loss <cross-entropy>, Anchor KL <mean KL>, Total loss <cross-entropy + w * KL>, ...`. The run's `hyperparams` record `stack_anchor_weight`.
+
+The weight is ignored at depth 0, when there is no frozen stack yet, and when every experience the stack holds is in the current scope; training is then exactly as without anchoring. Note that an experience edited since the frozen adapter was trained is anchored to its old answer when the old version is no longer in scope. MLX backend only.
+
+**Cost.** One extra forward and backward pass over an anchor batch per step, plus the recorded distributions in memory (answer tokens x vocabulary size, float32).
+
 ---
 
 ## Consolidation Controller
@@ -1539,6 +1559,7 @@ All settings use the `GROUNDCORTEX_` prefix. The config template is seeded to `~
 | `GROUNDCORTEX_JUDGE_MODE` | How recall probes are judged when the answer is not a verbatim or full content-word match. `strict`: the base model is asked only when the response contains at least half of the expected answer's significant words, and is asked whether the response states the expected answer. `lenient`: the base model is always asked whether the answers are similar - the behaviour of earlier releases, which may overstate recall. Any other value is rejected at startup. See [Quality gate](#quality-gate). | `strict` |
 | `GROUNDCORTEX_USE_QLORA` | Enable 4-bit quantized LoRA. **CUDA**: uses torchao `Int4WeightOnlyConfig` (tinygemm kernels). **macOS / Apple Silicon**: auto-routes to mlx-lm when `use_qlora=true` and the `.[mlx]` extra is installed - see [macOS (Apple Silicon) - 4-bit QLoRA](#macos-apple-silicon--4-bit-qlora). **CPU / MPS without mlx-lm**: fp16 fallback (no quantization, gradient checkpointing still enabled). | `false` |
 | `GROUNDCORTEX_ADAPTER_STACK_DEPTH` | Number of previous adapters each new adapter is trained (and served) on top of, frozen. `0` = train and serve over the base model only. An adapter can only be loaded while this equals the depth it was trained with. MLX backend only. See [Adapter Stacking](#adapter-stacking). | `0` |
+| `GROUNDCORTEX_STACK_ANCHOR_WEIGHT` | Experimental. Weight `w` of a KL penalty that keeps a stacked adapter from changing the frozen stack's answers on experiences outside the current training scope. `0` = off. Needs `GROUNDCORTEX_ADAPTER_STACK_DEPTH >= 1`; ignored at depth 0. MLX backend only. See [Stack anchoring](#stack-anchoring). | `0` |
 | `GROUNDCORTEX_NUM_LORA_LAYERS` | Number of top model layers to apply LoRA to. `0` = all layers. Limiting this has two effects: (1) **OOM prevention** - large MoE models create `O(n_experts × rank)` trainable parameters per layer; Adam's optimizer state can exceed available device memory when all layers are targeted; (2) **overfitting prevention** - with small training datasets, fewer trainable parameters prevents the model from fully memorizing training examples, which preserves general capabilities. | `0` |
 
 **Ingestion Sources**

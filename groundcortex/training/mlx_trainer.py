@@ -81,6 +81,14 @@ def _mlx_train_subprocess(train_args: dict, dataset_records: list) -> None:
 
     train_set = ChatDataset(dataset_records, tokenizer, mask_prompt=True)
     empty_set = ChatDataset([], tokenizer)
+    if train_args.get("anchor_examples"):
+        # Stack anchoring (GROUNDCORTEX_STACK_ANCHOR_WEIGHT > 0); see mlx_anchor.
+        from groundcortex.training.mlx_anchor import anchored_train_model
+        anchored_train_model(
+            args, model, tokenizer, train_set, empty_set,
+            train_args["anchor_examples"], train_args["anchor_weight"],
+        )
+        return
     _mlx_train_model(args, model, train_set, valid_set=empty_set)
 
 
@@ -95,11 +103,15 @@ class MLXTrainer:
         self._config = config
 
     def train(self, dataset: Dataset, version: str,
-              stack_paths: list[str] | None = None) -> str:
+              stack_paths: list[str] | None = None,
+              anchor_examples: list[dict] | None = None) -> str:
         """Fine-tune a 4-bit quantized LoRA adapter and return its path.
 
         stack_paths: adapter directories (oldest first) loaded frozen
         underneath the new adapter during training (adapter stacking).
+        anchor_examples: chat records whose answers the frozen stack's output
+        distribution is anchored on (GROUNDCORTEX_STACK_ANCHOR_WEIGHT); only
+        used together with stack_paths and a weight > 0.
         """
         import multiprocessing as mp
         import mlx.core as mx
@@ -123,6 +135,12 @@ class MLXTrainer:
         }
         if stack_paths:
             train_args["adapter_stack"] = list(stack_paths)
+            weight = float(getattr(cfg, "stack_anchor_weight", 0.0) or 0.0)
+            if anchor_examples and weight > 0:
+                train_args["anchor_examples"] = [
+                    {"messages": list(r["messages"])} for r in anchor_examples
+                ]
+                train_args["anchor_weight"] = weight
 
         # Run training in a subprocess. When the subprocess exits, the OS
         # unconditionally reclaims all Metal buffers it allocated. This is
@@ -147,7 +165,7 @@ class MLXTrainer:
 
     def hyperparams_snapshot(self) -> dict:
         cfg = self._config
-        return {
+        snap = {
             "model_name": cfg.model_name,
             "rank": cfg.rank[0],
             "alpha": cfg.alpha[0],
@@ -161,3 +179,7 @@ class MLXTrainer:
             "num_lora_layers": cfg.num_lora_layers[0],
             "gradient_accumulation": cfg.gradient_accumulation[0],
         }
+        # Recorded only when stack anchoring is on, so snapshots are unchanged otherwise.
+        if cfg.adapter_stack_depth > 0 and cfg.stack_anchor_weight > 0:
+            snap["stack_anchor_weight"] = cfg.stack_anchor_weight
+        return snap

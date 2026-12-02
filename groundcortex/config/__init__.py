@@ -164,6 +164,13 @@ class GroundCortexConfig(BaseSettings):
     # while this setting equals that depth. Supported on the MLX backend only.
     adapter_stack_depth: int = Field(default=0, ge=0)
 
+    # Stack anchoring. 0 = off (default). A weight w > 0, with
+    # adapter_stack_depth >= 1 on the MLX backend, adds w * KL(frozen stack ||
+    # model) on the answers of experiences held by the frozen adapters but not
+    # in the current training scope, so the new adapter is discouraged from
+    # overriding them. Ignored at depth 0 and when there is no frozen stack.
+    stack_anchor_weight: float = Field(default=0.0, ge=0)
+
     # Ingestion - local
     source_paths: list[Path] = []
 
