@@ -303,6 +303,21 @@ class Database:
         by_id = {r["id"]: self._row_to_experience(r) for r in rows}
         return [by_id[i] for i in ids if i in by_id]
 
+    def current_chunk_uids(self, uids: list[str]) -> set[str]:
+        """The given chunk_uids carried by at least one current (pending or trained) experience."""
+        if not uids:
+            return set()
+        placeholders = ",".join("?" * len(uids))
+        with self._conn() as con:
+            rows = con.execute(
+                f"""
+                SELECT DISTINCT chunk_uid FROM experiences
+                WHERE chunk_uid IN ({placeholders}) AND status IN ('pending', 'trained')
+                """,
+                uids,
+            ).fetchall()
+        return {r["chunk_uid"] for r in rows}
+
     def first_seen_by_chunk_uid(self, uids: list[str]) -> dict[str, str]:
         """Earliest created_at of any experience (any status) carrying each chunk_uid."""
         if not uids:

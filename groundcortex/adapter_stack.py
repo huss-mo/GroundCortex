@@ -161,31 +161,53 @@ def train_fn(trainer, stack_paths: list[str], anchor_examples: list[dict] | None
 
 
 def anchor_examples(db: "Database", stack: list[str], scope_ids: list[str]) -> list[dict]:
-    """Stack-anchor examples (GROUNDCORTEX_STACK_ANCHOR_WEIGHT): one per old experience.
+    """Stack-anchor examples (GROUNDCORTEX_STACK_ANCHOR_WEIGHT): one per old fact.
 
-    An old experience is one in the lineage (``experience_ids``) of a frozen
-    stack member that is not in the current training scope. Its anchor is its
-    primary training Q&A: the first training row of the most recent run that
-    trained it (``Database.get_cached_examples``, which never returns a
-    validation probe). Experiences without stored training rows are skipped.
+    Facts are matched by ``chunk_uid`` (the hash of the chunk text), not by
+    experience id, because re-ingesting a changed file gives every chunk of it
+    a new experience id. A fact held by a frozen stack member (an experience in
+    its lineage, ``experience_ids``) is anchored only when
+
+    * its chunk_uid is still carried by a current (pending or trained)
+      experience - the fact still exists unchanged; an edited or deleted fact
+      is never anchored, and
+    * no experience in the current training scope carries that chunk_uid -
+      a fact being retrained this cycle (under any experience id) is not
+      anchored.
+
+    Each chunk_uid is anchored once across all stack members. The anchor is
+    the frozen experience's own primary training Q&A: the first training row of
+    the most recent run that trained it (``Database.get_cached_examples``,
+    which never returns a validation probe); when several frozen experiences
+    carry the chunk_uid, the first one with stored training rows is used.
+    Facts without stored training rows are skipped.
     Returns ``[{"messages": [...]}, ...]``, oldest stack member first.
     """
-    scope = set(scope_ids)
-    held: list[str] = []
-    seen: set[str] = set()
+    scope_uids = {e.chunk_uid for e in db.get_experiences(list(scope_ids))}
+    by_uid: dict[str, list[str]] = {}  # chunk_uid -> frozen experience ids, in stack order
     for run_id in stack:
         member = db.get_run_by_id(run_id)
         if member is None:
             continue
-        for eid in member.experience_ids:
-            if eid not in scope and eid not in seen:
-                seen.add(eid)
-                held.append(eid)
+        for exp in db.get_experiences(list(member.experience_ids)):
+            uid = exp.chunk_uid
+            if uid is None or uid in scope_uids:
+                continue
+            ids = by_uid.setdefault(uid, [])
+            if exp.id not in ids:
+                ids.append(exp.id)
+    current = db.current_chunk_uids(list(by_uid))
+    held = {uid: ids for uid, ids in by_uid.items() if uid in current}
     first: dict[str, list[dict]] = {}
-    for row in db.get_cached_examples(held):
+    for row in db.get_cached_examples([eid for ids in held.values() for eid in ids]):
         if row.variant != "validation" and row.experience_id not in first:
             first[row.experience_id] = row.messages
-    return [{"messages": first[eid]} for eid in held if eid in first]
+    anchors: list[dict] = []
+    for ids in held.values():
+        eid = next((e for e in ids if e in first), None)
+        if eid is not None:
+            anchors.append({"messages": first[eid]})
+    return anchors
 
 
 def deletion_blockers(db: "Database", run: "TrainingRun") -> list[str]:
