@@ -46,6 +46,10 @@ class CurriculumManager:
     def __init__(self, db: Database, generate_fn: GenerateFn | None = None) -> None:
         self._db = db
         self._generator = ExampleGenerator(generate_fn)
+        # Experience id of each row of the last dataset built (None for
+        # regularization rows), in dataset order. Bookkeeping only: build()'s
+        # return value does not depend on it.
+        self.dataset_experience_ids: list[str | None] = []
 
     def build(
         self, run_id: str, train_ids: list[str] | None = None,
@@ -115,6 +119,7 @@ class CurriculumManager:
         # Build HuggingFace dataset from messages lists (validation rows excluded)
         hf_data = [{"messages": ex.messages} for ex in all_examples]
         dataset = Dataset.from_list(hf_data)
+        self.dataset_experience_ids = [ex.experience_id for ex in all_examples]
 
         return dataset, all_rows, new_val
 
@@ -169,4 +174,5 @@ class CurriculumManager:
         ]
 
         dataset = Dataset.from_list([{"messages": ex.messages} for ex in all_examples])
+        self.dataset_experience_ids = [ex.experience_id for ex in all_examples]
         return dataset, all_rows, new_val

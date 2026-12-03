@@ -623,6 +623,26 @@ The weight is ignored at depth 0, when there is no frozen stack yet, and when no
 
 **Cost.** One extra forward and backward pass over an anchor batch per step, plus the recorded distributions in memory (answer tokens x vocabulary size, float32).
 
+#### Standalone rehearsal
+
+When a fact the frozen stack already holds is trained again (it is in the current scope), the frozen adapters already answer it, so its training loss starts near zero and the new adapter learns little for it. Once the older adapters leave the stack, the fact can be lost. Standalone rehearsal (experimental, off by default) trains such facts with the frozen stack switched off, so the new adapter has to answer them by itself:
+
+```env
+GROUNDCORTEX_ADAPTER_STACK_DEPTH=1
+GROUNDCORTEX_STACK_REHEARSE_STANDALONE=true
+```
+
+With the setting on and a non-empty stack:
+
+- **Rehearsal examples.** The training rows of every experience in the current training scope whose `chunk_uid` is carried by an experience in the lineage of a frozen stack member and is still current (pending or trained). This is the complement of the anchor rule: anchored = held by the stack and not in scope; rehearsed = held by the stack and in scope. Facts are matched by `chunk_uid`, so a fact re-ingested unchanged under a new experience id is still rehearsed, and an edited fact is trained as new. Regularization rows and other in-scope rows form the new pool; held-out validation probes are never trained.
+- **Batches.** The total number of training steps is unchanged. Every batch comes from one pool only; the pool of each step follows a fixed schedule proportional to the pool sizes (with `r` rehearsal rows out of `N`, the first `i` steps hold `floor(i * r / N)` rehearsal batches). A pool smaller than the batch size is repeated to fill its batches.
+- **Loss.** Rehearsal batches: cross-entropy with the frozen stack off. New batches: cross-entropy with the stack on, as without this setting. With stack anchoring on, the KL term is added on every step and is always computed with the stack on.
+- **Logs.** The training output prints `Step N [rehearsal|new]: CE y` for every step (`, KL x` appended with stack anchoring), and each report line gives the mean cross-entropy of rehearsal and of new batches separately: `Iter N: Train loss <mean CE>, Rehearsal CE <mean> (k batch(es)), New CE <mean> (k batch(es)), ...`. The trainer's hyperparameter snapshot records `stack_rehearse_standalone: true`.
+
+The setting is ignored at depth 0, when there is no frozen stack yet, and when no in-scope fact is held by the stack; training is then exactly as without it. MLX backend only.
+
+**Cost.** None beyond stack anchoring's when both are on: a rehearsal batch takes the same forward and backward pass as any other batch.
+
 ---
 
 ## Consolidation Controller
@@ -1560,6 +1580,7 @@ All settings use the `GROUNDCORTEX_` prefix. The config template is seeded to `~
 | `GROUNDCORTEX_USE_QLORA` | Enable 4-bit quantized LoRA. **CUDA**: uses torchao `Int4WeightOnlyConfig` (tinygemm kernels). **macOS / Apple Silicon**: auto-routes to mlx-lm when `use_qlora=true` and the `.[mlx]` extra is installed - see [macOS (Apple Silicon) - 4-bit QLoRA](#macos-apple-silicon--4-bit-qlora). **CPU / MPS without mlx-lm**: fp16 fallback (no quantization, gradient checkpointing still enabled). | `false` |
 | `GROUNDCORTEX_ADAPTER_STACK_DEPTH` | Number of previous adapters each new adapter is trained (and served) on top of, frozen. `0` = train and serve over the base model only. An adapter can only be loaded while this equals the depth it was trained with. MLX backend only. See [Adapter Stacking](#adapter-stacking). | `0` |
 | `GROUNDCORTEX_STACK_ANCHOR_WEIGHT` | Experimental. Weight `w` of a KL penalty that keeps a stacked adapter from changing the frozen stack's answers on unchanged facts outside the current training scope (matched by `chunk_uid`; edited or deleted facts are not anchored). `0` = off. Needs `GROUNDCORTEX_ADAPTER_STACK_DEPTH >= 1`; ignored at depth 0. MLX backend only. See [Stack anchoring](#stack-anchoring). | `0` |
+| `GROUNDCORTEX_STACK_REHEARSE_STANDALONE` | Experimental. `true` trains the examples of in-scope facts that the frozen stack already holds (matched by `chunk_uid`) with the frozen stack switched off, so the new adapter learns to answer them by itself. Other examples train with the stack on. Needs `GROUNDCORTEX_ADAPTER_STACK_DEPTH >= 1`; ignored at depth 0. MLX backend only. See [Standalone rehearsal](#standalone-rehearsal). | `false` |
 | `GROUNDCORTEX_NUM_LORA_LAYERS` | Number of top model layers to apply LoRA to. `0` = all layers. Limiting this has two effects: (1) **OOM prevention** - large MoE models create `O(n_experts × rank)` trainable parameters per layer; Adam's optimizer state can exceed available device memory when all layers are targeted; (2) **overfitting prevention** - with small training datasets, fewer trainable parameters prevents the model from fully memorizing training examples, which preserves general capabilities. | `0` |
 
 **Ingestion Sources**

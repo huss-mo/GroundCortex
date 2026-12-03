@@ -144,20 +144,23 @@ def load_run_adapter(
     manager.load_adapter(run.adapter_path, version, stack_paths=paths)
 
 
-def train_fn(trainer, stack_paths: list[str], anchor_examples: list[dict] | None = None):
+def train_fn(trainer, stack_paths: list[str], anchor_examples: list[dict] | None = None,
+             rehearsal_mask: list[bool] | None = None):
     """trainer.train, with the frozen stack (and stack anchors) bound when there are any.
 
-    Without anchors this is exactly the call used before stack anchoring
-    existed; anchors are only passed together with a non-empty stack.
+    Without anchors and a rehearsal mask this is exactly the call used before
+    either existed; both are only passed together with a non-empty stack. The
+    rehearsal mask (GROUNDCORTEX_STACK_REHEARSE_STANDALONE) is passed only
+    when it marks at least one dataset row.
     """
     if not stack_paths:
         return trainer.train
+    kwargs: dict = {"stack_paths": list(stack_paths)}
     if anchor_examples:
-        return functools.partial(
-            trainer.train, stack_paths=list(stack_paths),
-            anchor_examples=list(anchor_examples),
-        )
-    return functools.partial(trainer.train, stack_paths=list(stack_paths))
+        kwargs["anchor_examples"] = list(anchor_examples)
+    if rehearsal_mask and any(rehearsal_mask):
+        kwargs["rehearsal_mask"] = [bool(m) for m in rehearsal_mask]
+    return functools.partial(trainer.train, **kwargs)
 
 
 def anchor_examples(db: "Database", stack: list[str], scope_ids: list[str]) -> list[dict]:
@@ -208,6 +211,31 @@ def anchor_examples(db: "Database", stack: list[str], scope_ids: list[str]) -> l
         if eid is not None:
             anchors.append({"messages": first[eid]})
     return anchors
+
+
+def rehearsal_experience_ids(db: "Database", stack: list[str], scope_ids: list[str]) -> set[str]:
+    """In-scope experiences a frozen stack member already holds (standalone rehearsal).
+
+    The complement of ``anchor_examples``' rule: an experience in the current
+    training scope is a rehearsal experience when its ``chunk_uid`` is carried
+    by an experience in the lineage (``experience_ids``) of some frozen stack
+    member and is still current (pending or trained). Facts are matched by
+    chunk_uid, not by experience id, so a fact re-ingested unchanged under a
+    new id is still a rehearsal experience; an edited fact (new chunk_uid) is
+    not. Used by GROUNDCORTEX_STACK_REHEARSE_STANDALONE.
+    """
+    scope = db.get_experiences(list(scope_ids))
+    scope_uids = {e.chunk_uid for e in scope if e.chunk_uid is not None}
+    frozen_uids: set[str] = set()
+    for run_id in stack:
+        member = db.get_run_by_id(run_id)
+        if member is None:
+            continue
+        for exp in db.get_experiences(list(member.experience_ids)):
+            if exp.chunk_uid in scope_uids:
+                frozen_uids.add(exp.chunk_uid)
+    current = db.current_chunk_uids(sorted(frozen_uids))
+    return {e.id for e in scope if e.chunk_uid in current}
 
 
 def deletion_blockers(db: "Database", run: "TrainingRun") -> list[str]:

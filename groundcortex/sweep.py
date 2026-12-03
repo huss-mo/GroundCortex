@@ -19,6 +19,7 @@ from groundcortex.adapter_stack import (
     check_sweep_depth,
     compute_stack,
     load_run_adapter,
+    rehearsal_experience_ids,
     require_supported_backend,
     resolve_stack_paths,
     train_fn,
@@ -51,6 +52,31 @@ def _build_grid(config: GroundCortexConfig) -> list[dict]:
         dict(zip(keys, combo))
         for combo in itertools.product(*[getattr(config, k) for k in keys])
     ]
+
+
+def _rehearsal_mask(
+    db: Database, stack: list[str], scope_ids: list[str],
+    row_experience_ids: list[str | None], n_rows: int,
+) -> list[bool] | None:
+    """Per dataset row: True when it is a training row of a rehearsal experience.
+
+    Rehearsal experiences come from ``rehearsal_experience_ids``. Regularization
+    rows (no experience id) are never rehearsal rows; validation probes are
+    never in the dataset. Returns None when no row is a rehearsal row.
+    """
+    if len(row_experience_ids) != n_rows:
+        raise RuntimeError(
+            f"Standalone rehearsal: {len(row_experience_ids)} row experience id(s) "
+            f"for a dataset of {n_rows} row(s)"
+        )
+    ids = rehearsal_experience_ids(db, stack, scope_ids)
+    mask = [eid is not None and eid in ids for eid in row_experience_ids]
+    facts = {eid for eid, m in zip(row_experience_ids, mask) if m}
+    logger.info(
+        "Standalone rehearsal: %d example(s) from %d fact(s) trained with the frozen stack off",
+        sum(mask), len(facts),
+    )
+    return mask if any(mask) else None
 
 
 async def run_sweep(
@@ -221,6 +247,20 @@ async def run_sweep(
                 config.stack_anchor_weight,
             )
 
+    # Standalone rehearsal (GROUNDCORTEX_STACK_REHEARSE_STANDALONE): the dataset
+    # rows of in-scope experiences a frozen adapter already holds are trained
+    # with the frozen stack off. Only computed when there is a frozen stack;
+    # otherwise training is unchanged.
+    rehearsal_mask: list[bool] | None = None
+    if config.stack_rehearse_standalone:
+        if stack_paths:
+            rehearsal_mask = _rehearsal_mask(
+                db, list(sweep.adapter_stack), list(experience_ids),
+                curriculum.dataset_experience_ids, len(dataset),
+            )
+        else:
+            logger.info("Standalone rehearsal ignored: no frozen adapter stack")
+
     # ------------------------------------------------------------------
     # D. Trial loop
     # ------------------------------------------------------------------
@@ -250,7 +290,8 @@ async def run_sweep(
                 trainer = create_trainer(trial_config)
                 try:
                     adapter_path = await loop.run_in_executor(
-                        None, train_fn(trainer, stack_paths, anchors), dataset, adapter_version
+                        None, train_fn(trainer, stack_paths, anchors, rehearsal_mask),
+                        dataset, adapter_version,
                     )
                 except Exception as exc:
                     logger.warning(

@@ -79,6 +79,24 @@ def _mlx_train_subprocess(train_args: dict, dataset_records: list) -> None:
         project_name="",
     )
 
+    if train_args.get("rehearsal_indices"):
+        # Standalone rehearsal (GROUNDCORTEX_STACK_REHEARSE_STANDALONE); see
+        # mlx_rehearse. Rehearsal rows train with the frozen stack off; stack
+        # anchoring, when on, is applied in the same loop.
+        from groundcortex.training.mlx_rehearse import rehearsal_train_model
+        idx = set(train_args["rehearsal_indices"])
+        rehearsal_train_model(
+            args, model, tokenizer,
+            ChatDataset([r for i, r in enumerate(dataset_records) if i not in idx],
+                        tokenizer, mask_prompt=True),
+            ChatDataset([r for i, r in enumerate(dataset_records) if i in idx],
+                        tokenizer, mask_prompt=True),
+            ChatDataset([], tokenizer),
+            train_args.get("anchor_examples") or [],
+            float(train_args.get("anchor_weight", 0.0)),
+        )
+        return
+
     train_set = ChatDataset(dataset_records, tokenizer, mask_prompt=True)
     empty_set = ChatDataset([], tokenizer)
     if train_args.get("anchor_examples"):
@@ -104,7 +122,8 @@ class MLXTrainer:
 
     def train(self, dataset: Dataset, version: str,
               stack_paths: list[str] | None = None,
-              anchor_examples: list[dict] | None = None) -> str:
+              anchor_examples: list[dict] | None = None,
+              rehearsal_mask: list[bool] | None = None) -> str:
         """Fine-tune a 4-bit quantized LoRA adapter and return its path.
 
         stack_paths: adapter directories (oldest first) loaded frozen
@@ -112,6 +131,9 @@ class MLXTrainer:
         anchor_examples: chat records whose answers the frozen stack's output
         distribution is anchored on (GROUNDCORTEX_STACK_ANCHOR_WEIGHT); only
         used together with stack_paths and a weight > 0.
+        rehearsal_mask: one flag per dataset row; flagged rows are trained
+        with the frozen stack switched off (GROUNDCORTEX_STACK_REHEARSE_STANDALONE).
+        Only used together with stack_paths and the setting on.
         """
         import multiprocessing as mp
         import mlx.core as mx
@@ -141,6 +163,16 @@ class MLXTrainer:
                     {"messages": list(r["messages"])} for r in anchor_examples
                 ]
                 train_args["anchor_weight"] = weight
+            if (rehearsal_mask and any(rehearsal_mask)
+                    and getattr(cfg, "stack_rehearse_standalone", False)):
+                if len(rehearsal_mask) != len(dataset):
+                    raise ValueError(
+                        f"rehearsal_mask has {len(rehearsal_mask)} entries for a "
+                        f"dataset of {len(dataset)} rows"
+                    )
+                train_args["rehearsal_indices"] = [
+                    i for i, m in enumerate(rehearsal_mask) if m
+                ]
 
         # Run training in a subprocess. When the subprocess exits, the OS
         # unconditionally reclaims all Metal buffers it allocated. This is
@@ -182,4 +214,7 @@ class MLXTrainer:
         # Recorded only when stack anchoring is on, so snapshots are unchanged otherwise.
         if cfg.adapter_stack_depth > 0 and cfg.stack_anchor_weight > 0:
             snap["stack_anchor_weight"] = cfg.stack_anchor_weight
+        # Likewise recorded only when standalone rehearsal is on.
+        if cfg.adapter_stack_depth > 0 and cfg.stack_rehearse_standalone:
+            snap["stack_rehearse_standalone"] = True
         return snap

@@ -171,6 +171,13 @@ class GroundCortexConfig(BaseSettings):
     # overriding them. Ignored at depth 0 and when there is no frozen stack.
     stack_anchor_weight: float = Field(default=0.0, ge=0)
 
+    # Standalone rehearsal. False = off (default). True, with
+    # adapter_stack_depth >= 1 on the MLX backend: the training examples of
+    # in-scope experiences that a frozen adapter already holds are trained with
+    # the frozen stack switched off, so the new adapter must answer them by
+    # itself. Ignored at depth 0 and when there is no frozen stack.
+    stack_rehearse_standalone: bool = False
+
     # Ingestion - local
     source_paths: list[Path] = []
 
