@@ -160,11 +160,10 @@ def rehearsal_train(
                 (ce, toks), grad = ce_value_and_grad(model, batch, lengths)
             finally:
                 set_stack(True)
+            kl = None
             if anchor is not None:
                 kl, kl_grad = kl_value_and_grad(model, *anchor)      # stack on
                 grad = tree_map(lambda g, k: g + weight * k, grad, kl_grad)
-            else:
-                kl = mx.array(0.0)
             if prev_grad is not None:
                 grad = tree_map(lambda x, y: x + y, grad, prev_grad)
             if do_update:
@@ -172,7 +171,11 @@ def rehearsal_train(
                     grad = tree_map(lambda x: x / grad_accum_steps, grad)
                 optimizer.update(model, grad)
                 grad = None
-            return ce, kl, toks, grad
+            # Without anchors no KL output: a constant array created inside the
+            # compiled function and returned from it fails to compile on some models.
+            if kl is None:
+                return ce, toks, grad
+            return ce, toks, grad, kl
 
         return step
 
@@ -210,14 +213,17 @@ def rehearsal_train(
         batch, lengths = next(rehearsal_batches if rehearse else new_batches)
         anchor = tuple(anchors[(it - 1) % len(anchors)]) if anchors else None
         tic = time.perf_counter()
-        ce, kl, toks, grad_accum = (step_rehearsal if rehearse else step_new)(
+        out = (step_rehearsal if rehearse else step_new)(
             batch, lengths, anchor, grad_accum, it % grad_accum_steps == 0,
         )
-        mx.eval(state, ce, kl, toks, grad_accum)
+        ce, toks, grad_accum = out[:3]
+        kl = out[3] if anchors else None
+        mx.eval(state, ce, toks, grad_accum, *([kl] if kl is not None else []))
         T._clear_cache(args.clear_cache_threshold)
         train_time += time.perf_counter() - tic
 
-        ce_v, kl_v = ce.item(), kl.item()
+        ce_v = ce.item()
+        kl_v = kl.item() if kl is not None else 0.0
         sums[rehearse] += ce_v
         counts[rehearse] += 1
         kl_sum += kl_v
