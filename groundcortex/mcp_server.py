@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
 from fastmcp import FastMCP
 
+from groundcortex import run_state
 from groundcortex.config import GroundCortexConfig
 
 if TYPE_CHECKING:
@@ -13,6 +15,15 @@ if TYPE_CHECKING:
     from groundcortex.inference.manager import InferenceManager
 
 logger = logging.getLogger(__name__)
+
+# How long trigger_consolidation waits for the run before answering "started".
+# Long enough for a run that finds nothing new to report "skipped" directly,
+# short enough to stay well inside any MCP client's tool-call timeout.
+_TRIGGER_WAIT_SECONDS = 10.0
+
+# The event loop only keeps weak references to tasks, so a background run is
+# held here until it finishes or it could be garbage-collected mid-training.
+_background_tasks: set[asyncio.Task] = set()
 
 
 def build_mcp_server(
@@ -37,33 +48,117 @@ def build_mcp_server(
         exists, and immediately hot-swaps it into the inference server.
 
         Returns status="skipped" if nothing has changed since the last run - safe to
-        call redundantly. This is a long-running operation (minutes, not seconds).
-        Do not call it if get_status shows pending_count=0.
+        call redundantly. Returns status="already_running" straight away if another
+        run (cron, CLI or MCP) is in progress.
+
+        Training takes minutes, so this call does not wait for it. If the run is
+        still going after a few seconds it returns status="started" and the run
+        continues in the background. Then poll get_status until
+        training_in_progress is false and read last_result for the outcome
+        (status "complete", "no-pass", "skipped" or "failed").
+
+        Source changes are only detected by this call, so pending_count=0 in
+        get_status does not mean there is nothing new to learn.
         """
         from groundcortex.consolidator import run_consolidation
-        return await run_consolidation("mcp", db, config, inference_manager)
+
+        async def _run() -> dict:
+            try:
+                return await run_consolidation("mcp", db, config, inference_manager)
+            except Exception as exc:
+                logger.exception("Consolidation triggered by MCP failed")
+                return {"status": "failed", "message": str(exc)}
+
+        # A task of its own, so the run outlives this request: a client that
+        # times out or disconnects must not cancel a training run halfway.
+        task = asyncio.create_task(_run())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+        done, _ = await asyncio.wait({task}, timeout=_TRIGGER_WAIT_SECONDS)
+        if done:
+            return task.result()
+        return {
+            "status": "started",
+            "trigger": "mcp",
+            "message": (
+                "Consolidation is running in the background. Poll get_status until "
+                "training_in_progress is false, then read last_result."
+            ),
+        }
 
     async def _get_status() -> dict:
-        """Returns the current service state: active adapter version, last training
-        run outcome, and loaded adapters.
+        """Returns the current service state: whether training is running and how
+        far it is, the active adapter version, and how the last run ended.
 
         Use this to check whether a training run is already in progress before
-        triggering another, to identify the active adapter version, or to inspect
-        why a previous run succeeded or failed.
+        triggering another, to follow a run's progress, to identify the active
+        adapter version, or to inspect why a previous run succeeded or failed.
+
+        - training_in_progress / current_run: current_run.phase is one of
+          ingesting, generating (building Q&A examples), training, evaluating,
+          finalizing. The model does not answer chat requests while generating
+          or evaluating, nor while training if it is offloaded.
+        - sweep: trial progress of the unfinished sweep. If training_in_progress
+          is false and sweep is not null, a run was interrupted and the next
+          trigger resumes it.
+        - pending_count: chunks ingested but not yet trained. Sources are only
+          read when a consolidation runs, so this is normally 0 between runs.
+        - last_result: outcome of the most recent consolidation since the server
+          started: trigger, started_at, finished_at, status ("complete",
+          "no-pass", "skipped" or "failed") and, when trained, version and
+          metrics. Read this after trigger_consolidation returned "started".
+          It is null after a restart; last_run and last_sweep persist.
+        - last_run: the most recent run. status="complete" means it passed the
+          quality gate and (see is_active) was swapped in; status="no-pass"
+          means it missed the gate and the previous adapter stayed active.
+        - last_sweep: status="failed" with a completed_at later than last_run's
+          means every trial of the latest run failed and no adapter was made.
         """
-        active_run = db.get_active_run()
+        current_run = run_state.snapshot()
+
+        sweep_progress = None
+        active_sweep = db.get_active_sweep()
+        if active_sweep is not None:
+            trials = db.get_sweep_runs(active_sweep.id)
+            in_flight = next(
+                (t for t in trials if t.status in ("running", "evaluating")), None
+            )
+            sweep_progress = {
+                "id": active_sweep.id,
+                "trials_total": active_sweep.total,
+                "trials_finished": sum(t.status in ("complete", "failed") for t in trials),
+                "trials_failed": sum(t.status == "failed" for t in trials),
+                # 1-based number of the trial being trained or evaluated right now
+                "current_trial": in_flight.combo_index + 1 if in_flight else None,
+            }
+
+        last_run = db.get_latest_run()
+        last_sweep = db.get_latest_finished_sweep()
         return {
             "active_version": inference_manager.get_active_version(),
             "model_name": config.model_name,
             "loaded_adapters": inference_manager.list_loaded_adapters(),
+            "training_in_progress": current_run is not None,
+            "current_run": current_run,
+            "sweep": sweep_progress,
+            "pending_count": db.count_pending(),
+            "last_result": run_state.last_result(),
             "last_run": {
-                "id": active_run.id,
-                "version": active_run.version,
-                "status": active_run.status,
-                "trigger": active_run.trigger,
-                "metrics": active_run.metrics,
-                "completed_at": active_run.completed_at,
-            } if active_run else None,
+                "id": last_run.id,
+                "version": last_run.version,
+                "status": last_run.status,
+                "is_active": last_run.is_active,
+                "trigger": last_run.trigger,
+                "metrics": last_run.metrics,
+                "completed_at": last_run.completed_at,
+            } if last_run else None,
+            "last_sweep": {
+                "id": last_sweep.id,
+                "status": last_sweep.status,
+                "trials_total": last_sweep.total,
+                "completed_at": last_sweep.completed_at,
+            } if last_sweep else None,
         }
 
     def _complete_runs_asc(include_no_pass: bool = False):
@@ -115,7 +210,7 @@ def build_mcp_server(
         or to compare specific knowledge versions. Cannot be called while training
         is in progress.
         """
-        if inference_manager.is_training:
+        if inference_manager.is_training or run_state.is_running():
             return {"status": "error", "message": "Cannot switch adapter: training in progress."}
 
         if version_id.lower() == "base":

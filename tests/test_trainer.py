@@ -128,3 +128,75 @@ def test_hyperparams_snapshot_includes_num_lora_layers(config):
 def test_hyperparams_snapshot_includes_gradient_accumulation(config):
     config.gradient_accumulation = [4]
     assert LoRATrainer(config).hyperparams_snapshot()["gradient_accumulation"] == 4
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Device memory is released when training fails
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class _FakeModel:
+    """Stands in for the training model; a weakref shows whether it is still alive."""
+
+    class config:
+        num_hidden_layers = 10
+
+    def named_modules(self):
+        return []
+
+    def print_trainable_parameters(self):
+        pass
+
+
+def test_failed_training_frees_the_model_before_raising(config):
+    """An OOM mid-training must not leave the model in memory: the sweep loads
+    the inference model right after, and on a small GPU both do not fit."""
+    import gc
+    import weakref
+
+    model_refs: list[weakref.ref] = []
+    alive_at_release: list[bool] = []
+
+    def load_model(*args, **kwargs):
+        model = _FakeModel()
+        model_refs.append(weakref.ref(model))
+        return model, MagicMock()
+
+    def fake_release():
+        gc.collect()
+        alive_at_release.append(model_refs[0]() is not None)
+
+    def failing_sft_trainer(**kwargs):
+        trainer = MagicMock()
+        held = kwargs["model"]  # the real trainer holds the model too
+
+        def train():
+            _ = held
+            raise MemoryError("CUDA out of memory")
+
+        trainer.train = train
+        return trainer
+
+    # Plain functions (new=), not mocks: a mock records its call arguments and
+    # would itself keep the model alive.
+    with (
+        patch("groundcortex.training.trainer._load_model", new=load_model),
+        patch("groundcortex.training.trainer.LoraConfig"),
+        patch("groundcortex.training.trainer.get_peft_model", new=lambda m, _c: m),
+        patch("groundcortex.training.trainer.SFTConfig"),
+        patch("groundcortex.training.trainer.SFTTrainer", new=failing_sft_trainer),
+        patch("groundcortex.training.trainer._release_device_memory", new=fake_release),
+        # pytest's log capture keeps the record, and with it the traceback and
+        # the model; a real log handler writes the record and drops it.
+        patch("groundcortex.training.trainer.logger"),
+    ):
+        with pytest.raises(RuntimeError, match="MemoryError: CUDA out of memory"):
+            LoRATrainer(config).train(_mini_dataset(), "v1")
+
+    assert alive_at_release == [False]
+
+
+def test_successful_training_also_releases_device_memory(config):
+    with patch("groundcortex.training.trainer._release_device_memory") as release:
+        _run_train(config)
+    release.assert_called_once()

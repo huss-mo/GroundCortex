@@ -17,9 +17,11 @@ _SYSTEM_PROMPT = (
     "You generate training question-answer pairs from factual content.\n"
     "Given a passage, output exactly 5 diverse Q&A pairs as a JSON array.\n"
     "Vary the phrasing, angle, and approach across questions.\n"
-    "Include at least one direct recall question, one reasoning or implication question,\n"
-    "and one scenario or comparative question.\n"
+    "Include at least one direct recall question and one reasoning or implication question.\n"
+    "Ask scenario or comparison questions only if the passage itself supports them.\n"
     "All answers must be grounded in the provided content - do not add information not present in the passage.\n"
+    "Only ask questions the passage answers. Never write an answer saying something is not mentioned,\n"
+    "not covered, or that the passage only covers something else.\n"
     "Output only the JSON array, nothing else."
 )
 

@@ -77,6 +77,7 @@ def wrap_trusted_hosts(asgi_app, allowed_hosts_cfg: str):
         allowed_hosts=["localhost", "127.0.0.1"] + hostnames,
     )
 
+
 # Force UTF-8 file I/O on Windows (required for TRL's Jinja template files).
 os.environ.setdefault("PYTHONUTF8", "1")
 
@@ -533,6 +534,7 @@ async def main() -> None:
     from dotenv import load_dotenv
     load_dotenv(override=False)
 
+    from groundcortex.auth import add_bearer_auth
     from groundcortex.inference.manager import create_manager
     from groundcortex.inference_server import app as inference_app
     from groundcortex.inference_server import init as init_inference
@@ -619,7 +621,10 @@ async def main() -> None:
     # ── Start both HTTP servers concurrently ───────────────────────────────────
     mcp_server = uvicorn.Server(
         uvicorn.Config(
-            wrap_trusted_hosts(mcp.http_app(), config.mcp_allowed_hosts),
+            wrap_trusted_hosts(
+                add_bearer_auth(mcp.http_app(), config.mcp_api_key),
+                config.mcp_allowed_hosts,
+            ),
             host=config.mcp_host,
             port=config.mcp_port,
             forwarded_allow_ips=config.mcp_forwarded_allow_ips,

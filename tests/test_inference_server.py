@@ -220,6 +220,7 @@ class TestBearerAuth:
         server_mod._config = _config_with_key("secret")
         r = TestClient(app, raise_server_exceptions=False).get("/v1/models")
         assert r.status_code == 401
+        assert r.headers["WWW-Authenticate"] == "Bearer"
 
     def test_api_key_configured_accepts_correct_token(self):
         server_mod._inference_manager = _manager()

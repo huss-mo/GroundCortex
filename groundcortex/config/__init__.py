@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 if TYPE_CHECKING:
     pass
@@ -38,6 +38,21 @@ def _parse_int_list(v: object) -> list[int]:
             return [int(x) for x in json.loads(v)]
         return [int(v)]
     return v  # type: ignore[return-value]
+
+
+def _split_list(v: object) -> object:
+    """Turn an env/.env string into a list: a JSON array, or comma-separated values.
+
+    The string-list fields are marked NoDecode so pydantic-settings hands the raw
+    string to this function. Without that it JSON-decodes the value first and
+    rejects anything that is not JSON, such as a bare ID or `a,b`.
+    """
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith("["):
+            return json.loads(s)
+        return [part.strip() for part in s.split(",") if part.strip()]
+    return v
 
 
 def _get_root_dir() -> Path:
@@ -179,7 +194,7 @@ class GroundCortexConfig(BaseSettings):
     stack_rehearse_standalone: bool = False
 
     # Ingestion - local
-    source_paths: list[Path] = []
+    source_paths: Annotated[list[Path], NoDecode] = []
 
     # Ingestion - sectioning
     section_depth: int = 3                # heading levels to split on: 1=#, 2=##, 3=###
@@ -191,8 +206,13 @@ class GroundCortexConfig(BaseSettings):
     word_split_overlap: int = 5           # overlapping words between adjacent chunks
 
     # Ingestion - remote
-    remote_source_urls: list[str] = []
+    remote_source_urls: Annotated[list[str], NoDecode] = []
     remote_source_api_key: str = ""
+
+    # Ingestion - Open WebUI knowledge bases
+    openwebui_url: str = ""               # e.g. http://open-webui:8080 (no /api suffix)
+    openwebui_api_key: str = ""           # API key of an account that can read the knowledge bases
+    openwebui_knowledge_ids: Annotated[list[str], NoDecode] = []
 
     # Cron
     cron_enabled: bool = True
@@ -202,7 +222,7 @@ class GroundCortexConfig(BaseSettings):
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 4343
     mcp_api_key: str = ""
-    mcp_exposed_tools: list[str] = []  # empty = all tools
+    mcp_exposed_tools: Annotated[list[str], NoDecode] = []  # empty = all tools
 
     # Trusted upstream proxy IPs for X-Forwarded-* headers (uvicorn).
     # Default "127.0.0.1" means only a local proxy is trusted.
@@ -260,22 +280,15 @@ class GroundCortexConfig(BaseSettings):
     @classmethod
     def parse_paths(cls, v: object) -> list[Path]:
         if isinstance(v, str):
-            return [Path(p.strip()).expanduser() for p in v.split(",") if p.strip()]
+            return [Path(p).expanduser() for p in _split_list(v)]  # type: ignore[union-attr]
         return v  # type: ignore[return-value]
 
-    @field_validator("remote_source_urls", mode="before")
+    @field_validator(
+        "remote_source_urls", "openwebui_knowledge_ids", "mcp_exposed_tools", mode="before"
+    )
     @classmethod
-    def parse_urls(cls, v: object) -> list[str]:
-        if isinstance(v, str):
-            return [u.strip() for u in v.split(",") if u.strip()]
-        return v  # type: ignore[return-value]
-
-    @field_validator("mcp_exposed_tools", mode="before")
-    @classmethod
-    def parse_tools(cls, v: object) -> list[str]:
-        if isinstance(v, str):
-            return [t.strip() for t in v.split(",") if t.strip()]
-        return v  # type: ignore[return-value]
+    def parse_str_list(cls, v: object) -> list[str]:
+        return _split_list(v)  # type: ignore[return-value]
 
     @model_validator(mode="after")
     def resolve_data_paths(self) -> "GroundCortexConfig":
@@ -284,6 +297,15 @@ class GroundCortexConfig(BaseSettings):
             self.output_dir = self.root_dir / "adapters"
         if self.buffer_db is None:
             self.buffer_db = self.root_dir / "groundcortex.db"
+        return self
+
+    @model_validator(mode="after")
+    def check_openwebui_source(self) -> "GroundCortexConfig":
+        if self.openwebui_knowledge_ids and not (self.openwebui_url and self.openwebui_api_key):
+            raise ValueError(
+                "GROUNDCORTEX_OPENWEBUI_KNOWLEDGE_IDS is set, so GROUNDCORTEX_OPENWEBUI_URL "
+                "and GROUNDCORTEX_OPENWEBUI_API_KEY are required too."
+            )
         return self
 
     @model_validator(mode="after")

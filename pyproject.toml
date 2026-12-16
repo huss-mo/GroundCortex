@@ -1,6 +1,6 @@
 [project]
 name = "groundcortex"
-version = "0.2.15"
+version = "0.2.16"
 description = "Automated thought consolidation engine for AI agents using LoRA fine-tuning"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -15,7 +15,7 @@ dependencies = [
     "fastmcp",
     "fastapi",
     "uvicorn",
-    "pydantic-settings",
+    "pydantic-settings>=2.7",  # NoDecode (comma-separated list settings)
     "httpx",
     "apscheduler",
     "torchao",

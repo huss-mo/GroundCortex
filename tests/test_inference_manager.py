@@ -138,6 +138,94 @@ class TestGenerateBase:
         manager.generate_base([{"role": "user", "content": "hi"}])
         manager._base_model.generate.assert_called_once()
 
+    def test_disables_adapter_while_generating(self, manager):
+        base = _attach_mock_model(manager)
+        peft = MagicMock()
+        manager._model = peft
+
+        def _check_inside_context(**_):
+            peft.disable_adapter.return_value.__enter__.assert_called_once()
+            peft.disable_adapter.return_value.__exit__.assert_not_called()
+            return MagicMock()
+
+        base.generate.side_effect = _check_inside_context
+        manager.generate_base([{"role": "user", "content": "hi"}])
+
+        peft.disable_adapter.return_value.__exit__.assert_called_once()
+
+
+class TestGenerateBaseRealPeft:
+    """generate_base must bypass the adapter on a real PeftModel.
+
+    PeftModel.from_pretrained() injects LoRA layers into the base model in
+    place, so mocks cannot catch the adapter leaking into "base" generation.
+    Uses a tiny randomly-initialised Llama: no download, CPU only.
+    """
+
+    @pytest.fixture
+    def setup(self, manager, tmp_path):
+        import copy
+        import torch
+        from peft import LoraConfig, get_peft_model
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        torch.manual_seed(0)
+        base = LlamaForCausalLM(LlamaConfig(
+            vocab_size=32, hidden_size=16, intermediate_size=32,
+            num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+        )).eval()
+        ids = torch.tensor([[1, 2, 3, 4]])
+        with torch.no_grad():
+            ref = base(ids).logits.clone()
+
+        # init_lora_weights=False -> non-zero LoRA B, so the adapter changes outputs.
+        trained = get_peft_model(copy.deepcopy(base), LoraConfig(
+            r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"],
+            init_lora_weights=False,
+        ))
+        trained.save_pretrained(tmp_path / "v1")
+
+        manager._base_model = base
+        manager._tokenizer = MagicMock()
+        manager.load_adapter(str(tmp_path / "v1"), "v1")
+        manager.set_active("v1")
+
+        def logits_now():
+            with torch.no_grad():
+                return base(ids).logits
+
+        captured = {}
+
+        def fake_run_generate(model, messages, max_new_tokens=512, **_):
+            with torch.no_grad():
+                captured["logits"] = model(ids).logits
+            return "ok"
+
+        return torch, ref, logits_now, captured, fake_run_generate
+
+    def test_adapter_is_injected_into_base_model_in_place(self, setup):
+        torch, ref, logits_now, _, _ = setup
+        assert not torch.allclose(logits_now(), ref)
+
+    def test_generate_base_matches_pristine_base(self, manager, setup):
+        torch, ref, _, captured, fake = setup
+        with patch.object(manager, "_run_generate", side_effect=fake):
+            manager.generate_base([{"role": "user", "content": "hi"}])
+        assert torch.allclose(captured["logits"], ref)
+
+    def test_adapter_re_enabled_after_generate_base(self, manager, setup):
+        torch, ref, logits_now, _, fake = setup
+        with patch.object(manager, "_run_generate", side_effect=fake):
+            manager.generate_base([{"role": "user", "content": "hi"}])
+        assert not torch.allclose(logits_now(), ref)
+
+    def test_unloaded_adapter_stays_disabled_after_generate_base(self, manager, setup):
+        torch, ref, logits_now, _, fake = setup
+        manager.unload_adapter()
+        with patch.object(manager, "_run_generate", side_effect=fake):
+            manager.generate_base([{"role": "user", "content": "hi"}])
+        assert torch.allclose(logits_now(), ref)
+
 
 # ---------------------------------------------------------------------------
 # enable_thinking override
@@ -176,6 +264,33 @@ class TestEnableThinking:
         m = self._make_manager("meta-llama/Llama-3-8B")
         kwargs = self._captured_template_kwargs(m, enable_thinking=True)
         assert "enable_thinking" not in kwargs
+
+
+class TestStreamThinkingTag:
+    """generate_stream() must open the <think> block that the template opened in the prompt."""
+
+    def _stream(self, chunks: list[str], enable_thinking: bool) -> str:
+        cfg = MagicMock()
+        cfg.model_name = "Qwen/Qwen3.5-9B"
+        m = InferenceManager(cfg)
+        _attach_mock_model(m)
+        with patch("transformers.TextIteratorStreamer", return_value=iter(chunks)):
+            return "".join(m.generate_stream([{"role": "user", "content": "hi"}],
+                                             enable_thinking=enable_thinking))
+
+    def test_adds_open_tag_when_thinking(self):
+        out = self._stream(["", "Let me", " think.", "</think>", "\n\nHi"], enable_thinking=True)
+        assert out == "<think>\nLet me think.</think>\n\nHi"
+
+    def test_no_tag_when_thinking_off(self):
+        assert self._stream(["Hi", " there"], enable_thinking=False) == "Hi there"
+
+    def test_no_duplicate_tag_when_model_emits_it(self):
+        out = self._stream(["<think>\nhmm", "</think>Hi"], enable_thinking=True)
+        assert out == "<think>\nhmm</think>Hi"
+
+    def test_no_tag_for_empty_stream(self):
+        assert self._stream([], enable_thinking=True) == ""
 
 
 # ---------------------------------------------------------------------------
@@ -229,3 +344,43 @@ class TestSamplingParams:
         kw = self._gen_kwargs(m, model)  # no sampling params
         for param in ("top_p", "top_k", "min_p", "repetition_penalty", "frequency_penalty"):
             assert param not in kw, f"{param} should not be in gen_kwargs when None"
+
+
+# ---------------------------------------------------------------------------
+# stop tokens
+# ---------------------------------------------------------------------------
+
+class TestStopTokenIds:
+    """Generation must stop at the chat end-of-turn token (tokenizer EOS).
+
+    Qwen3.5 ships no generation_config.json, so the model's eos_token_id is
+    <|endoftext|> only; without <|im_end|> the model rambles into fake turns.
+    """
+
+    def _tok(self, eos_id):
+        tok = MagicMock()
+        tok.eos_token_id = eos_id
+        return tok
+
+    def test_adds_tokenizer_eos_to_int_model_eos(self):
+        from groundcortex.inference.manager import _stop_token_ids
+        assert _stop_token_ids(self._tok(248046), 248044) == [248044, 248046]
+
+    def test_preserves_list_without_duplicates(self):
+        from groundcortex.inference.manager import _stop_token_ids
+        assert _stop_token_ids(self._tok(1), [1, 106]) == [1, 106]
+
+    def test_none_model_eos(self):
+        from groundcortex.inference.manager import _stop_token_ids
+        assert _stop_token_ids(self._tok(7), None) == [7]
+
+    def test_load_base_sets_generation_config_eos(self, config):
+        base = MagicMock()
+        base.to.return_value = base
+        base.generation_config.eos_token_id = 248044
+        tok = self._tok(248046)
+        tok.pad_token = "<|endoftext|>"
+        with patch("groundcortex.inference.manager.AutoModelForCausalLM.from_pretrained", return_value=base), \
+             patch("groundcortex.inference.manager.AutoTokenizer.from_pretrained", return_value=tok):
+            InferenceManager(config).load_base()
+        assert base.generation_config.eos_token_id == [248044, 248046]

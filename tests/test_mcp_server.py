@@ -31,9 +31,14 @@ def _cfg(tmp_path, exposed_tools=None) -> GroundCortexConfig:
     )
 
 
-def _db(active_run=None, pending=0):
+def _db(active_run=None, pending=0, latest_run=None, active_sweep=None, sweep_runs=None,
+        last_sweep=None):
     db = MagicMock()
     db.get_active_run.return_value = active_run
+    db.get_latest_run.return_value = latest_run if latest_run is not None else active_run
+    db.get_active_sweep.return_value = active_sweep
+    db.get_sweep_runs.return_value = list(sweep_runs or [])
+    db.get_latest_finished_sweep.return_value = last_sweep
     db.count_pending.return_value = pending
     return db
 

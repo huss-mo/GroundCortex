@@ -167,6 +167,18 @@ def main() -> None:
     print("  This trains a LoRA adapter - may take several minutes on first run.")
 
     result = call_mcp_tool("trigger_consolidation")
+    if result.get("status") in ("started", "already_running"):
+        # Training runs in the background on the server. Wait for it to finish,
+        # then read its outcome from get_status.
+        print("  Training in the background, waiting for it to finish...")
+        while True:
+            time.sleep(15)
+            status = call_mcp_tool("get_status")
+            if not status.get("training_in_progress"):
+                break
+            phase = (status.get("current_run") or {}).get("phase")
+            print(f"    ...{phase}")
+        result = status.get("last_result") or {"status": "unknown"}
     print(f"  Status:  {result.get('status')}")
     print(f"  Message: {result.get('message', '')}")
     if result.get("version"):

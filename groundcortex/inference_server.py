@@ -7,9 +7,11 @@ import uuid
 from typing import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from groundcortex import run_state
+from groundcortex.auth import unauthorized_response
 from groundcortex.buffer.db import Database
 from groundcortex.config import GroundCortexConfig
 from groundcortex.inference.manager import InferenceManager
@@ -40,10 +42,9 @@ def init(manager: InferenceManager, config: GroundCortexConfig, db: Database) ->
 
 @app.middleware("http")
 async def bearer_auth(request: Request, call_next):
-    if _config and _config.inference_api_key:
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or auth[7:] != _config.inference_api_key:
-            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    denied = unauthorized_response(request, _config.inference_api_key) if _config else None
+    if denied is not None:
+        return denied
     return await call_next(request)
 
 
@@ -87,11 +88,17 @@ class ChatCompletionRequest(BaseModel):
 # Endpoints
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _model_busy() -> bool:
+    """True while the model cannot serve chat: it is offloaded for training, or
+    the pipeline is using it to generate training examples or evaluate a trial."""
+    return _inference_manager.is_training or run_state.model_in_use()
+
+
 @app.get("/v1/models")
 async def list_models():
     if _inference_manager is None:
         raise HTTPException(503, "Inference manager not initialized.")
-    if _inference_manager.is_training:
+    if _model_busy():
         raise HTTPException(503, "Model temporarily unavailable: training in progress.")
     adapters = _inference_manager.list_loaded_adapters()
     active = _inference_manager.get_active_version()
@@ -107,7 +114,7 @@ async def list_models():
 async def chat_completions(request: ChatCompletionRequest):
     if _inference_manager is None:
         raise HTTPException(503, "Inference manager not initialized.")
-    if _inference_manager.is_training:
+    if _model_busy():
         raise HTTPException(503, "Model temporarily unavailable: training in progress.")
     if not _inference_manager.is_ready:
         raise HTTPException(503, "Base model not loaded.")
@@ -268,7 +275,7 @@ def _complete_runs_asc(include_no_pass: bool = False):
 async def switch_adapter(req: SwitchRequest):
     if _inference_manager is None or _db is None:
         raise HTTPException(503, "Server not initialized.")
-    if _inference_manager.is_training:
+    if _inference_manager.is_training or run_state.is_running():
         raise HTTPException(503, "Cannot switch adapter: training in progress.")
 
     version = req.version
@@ -348,11 +355,14 @@ async def switch_adapter(req: SwitchRequest):
 # Training control (used by the CLI --train command)
 # ──────────────────────────────────────────────────────────────────────────────
 
+_background_tasks: set[asyncio.Task] = set()
+
+
 @app.post("/v1/control/train")
 async def trigger_training():
     if _inference_manager is None or _db is None or _config is None:
         raise HTTPException(503, "Server not initialized.")
-    if _inference_manager.is_training:
+    if _inference_manager.is_training or run_state.is_running():
         raise HTTPException(409, "Training already in progress.")
 
     async def _run():
@@ -363,7 +373,11 @@ async def trigger_training():
             import logging
             logging.getLogger(__name__).exception("Background training task failed")
 
-    asyncio.create_task(_run())
+    # The event loop only keeps a weak reference to tasks, so hold one here
+    # until the run finishes or it could be garbage-collected mid-training.
+    task = asyncio.create_task(_run())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
     return {"status": "started"}
 
 
@@ -371,7 +385,7 @@ async def trigger_training():
 async def trigger_dry_run():
     if _config is None or _inference_manager is None:
         raise HTTPException(503, "Server not initialized.")
-    if _inference_manager.is_training:
+    if _inference_manager.is_training or run_state.is_running():
         raise HTTPException(409, "Training in progress, try again later.")
     from groundcortex.consolidator import run_dry_run
     return await run_dry_run(_config, _inference_manager)

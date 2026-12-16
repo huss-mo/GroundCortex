@@ -7,6 +7,17 @@ from groundcortex.buffer.db import Database
 from groundcortex.config import GroundCortexConfig
 
 
+@pytest.fixture(autouse=True)
+def _reset_run_state():
+    """The consolidation lock is process-wide; never let one test leak it into the next."""
+    from groundcortex import run_state
+    run_state.end()
+    run_state._last_result = None
+    yield
+    run_state.end()
+    run_state._last_result = None
+
+
 @pytest.fixture()
 def db(tmp_path):
     """Fresh isolated SQLite database for each test."""

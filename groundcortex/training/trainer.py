@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gc
+import logging
 import os
 from pathlib import Path
 
@@ -11,6 +13,8 @@ from trl import SFTConfig, SFTTrainer
 
 from groundcortex.config import GroundCortexConfig
 from groundcortex.model_registry import find_lora_targets, patch_chat_template_for_trl
+
+logger = logging.getLogger(__name__)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -81,6 +85,15 @@ def _load_model(model_name: str, use_qlora: bool = False):
     return model, tokenizer
 
 
+def _release_device_memory() -> None:
+    """Free the GPU/MPS memory of a training model that is no longer referenced."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 # ──────────────────────────────────────────────────────────────────────────────
 # LoRATrainer
 # ──────────────────────────────────────────────────────────────────────────────
@@ -97,7 +110,28 @@ class LoRATrainer:
         self._device = _get_device()
 
     def train(self, dataset: Dataset, version: str) -> str:
-        """Train a LoRA adapter on `dataset` and return the adapter path."""
+        """Train a LoRA adapter on `dataset` and return the adapter path.
+
+        The training model is released from device memory before this returns
+        or raises, so the caller can load the inference model straight after.
+        """
+        adapter_dir = ""
+        failure: str | None = None
+        try:
+            adapter_dir = self._train(dataset, version)
+        except Exception as exc:
+            # The traceback keeps the frames that own the model alive, so the
+            # memory can only be freed once this handler has ended. Log the
+            # traceback here and re-raise a plain error afterwards.
+            logger.exception("Training %s failed", version)
+            failure = f"{type(exc).__name__}: {exc}"
+
+        _release_device_memory()
+        if failure is not None:
+            raise RuntimeError(failure)
+        return adapter_dir
+
+    def _train(self, dataset: Dataset, version: str) -> str:
         cfg = self._config
         model, tokenizer = _load_model(cfg.model_name, use_qlora=cfg.use_qlora)
 
@@ -156,18 +190,6 @@ class LoRATrainer:
 
         model.save_pretrained(adapter_dir)
         tokenizer.save_pretrained(adapter_dir)
-
-        # Explicitly free training model so GPU/MPS memory is released before
-        # load_base() loads the inference model for evaluation.
-        import gc
-        import torch
-        del model, tokenizer, trainer
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        elif torch.backends.mps.is_available():
-            torch.mps.empty_cache()
-
         return adapter_dir
 
     def hyperparams_snapshot(self) -> dict:

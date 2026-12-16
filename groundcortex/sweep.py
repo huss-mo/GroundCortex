@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from groundcortex import run_state
 from groundcortex.adapter_stack import (
     anchor_examples,
     check_sweep_depth,
@@ -52,6 +53,26 @@ def _build_grid(config: GroundCortexConfig) -> list[dict]:
         dict(zip(keys, combo))
         for combo in itertools.product(*[getattr(config, k) for k in keys])
     ]
+
+
+def _ingest_sources(config: GroundCortexConfig, db: Database) -> int:
+    """Run every configured ingestion adapter. Returns the number of new experiences.
+
+    Blocking (file reads and HTTP fetches), so run_sweep() calls it in a thread.
+    """
+    new_from_files = FileAdapter(config, db).ingest()
+
+    remote_new: list = []
+    if config.remote_source_urls:
+        from groundcortex.ingestion.remote_adapter import RemoteFileAdapter
+        remote_new = RemoteFileAdapter(config, db).ingest()
+
+    owui_new: list = []
+    if config.openwebui_knowledge_ids:
+        from groundcortex.ingestion.openwebui_adapter import OpenWebUIAdapter
+        owui_new = OpenWebUIAdapter(config, db).ingest()
+
+    return len(new_from_files) + len(remote_new) + len(owui_new)
 
 
 def _rehearsal_mask(
@@ -114,13 +135,20 @@ async def run_sweep(
         sweep_runs = db.get_sweep_runs(sweep.id)
         logger.info("Resuming sweep %s (%d/%d trials)", sweep.id[:8], sweep.total, sweep.total)
 
-        # Rebuild dataset (curriculum uses cached training_examples from DB)
+        # Rebuild dataset (curriculum uses cached training_examples from DB).
+        # build() generates Q&A with the model for any pending experience, so it
+        # runs in a thread to keep the event loop (both servers) responsive.
+        run_state.set_phase("generating")
         curriculum = CurriculumManager(db, generate_fn)
         scope_ids = sweep.scope_ids
         if scope_ids is None:
-            dataset, all_rows, val_rows = curriculum.build(sweep.id)
+            dataset, all_rows, val_rows = await loop.run_in_executor(
+                None, curriculum.build, sweep.id
+            )
         else:
-            dataset, all_rows, val_rows = curriculum.build(sweep.id, train_ids=scope_ids)
+            dataset, all_rows, val_rows = await loop.run_in_executor(
+                None, lambda: curriculum.build(sweep.id, train_ids=scope_ids)
+            )
 
         # Handle any experiences that became pending after the sweep started
         scope = db.get_training_scope()
@@ -141,17 +169,16 @@ async def run_sweep(
         # ------------------------------------------------------------------
         # B. Ingest
         # ------------------------------------------------------------------
-        file_adapter = FileAdapter(config, db)
-        new_from_files = file_adapter.ingest()
-
-        remote_new: list = []
-        if config.remote_source_urls:
-            from groundcortex.ingestion.remote_adapter import RemoteFileAdapter
-            remote_adapter = RemoteFileAdapter(config, db)
-            remote_new = remote_adapter.ingest()
-
-        total_new = len(new_from_files) + len(remote_new)
+        run_state.set_phase("ingesting")
+        total_new = await loop.run_in_executor(None, _ingest_sources, config, db)
         logger.info("Ingestion complete. New pending experiences: %d", total_new)
+
+        requeued = db.requeue_failed_sweep_experiences()
+        if requeued:
+            logger.info(
+                "Retrying %d experience(s) from an earlier run in which every trial failed.",
+                requeued,
+            )
 
         pending_now = db.count_pending()
         if pending_now == 0 and not strategy.runs_without_pending:
@@ -182,6 +209,11 @@ async def run_sweep(
 
         # Scope selection: the default strategy returns None (all pending +
         # trained); another strategy returns an explicit list of experience ids.
+        # A custom strategy may score candidates with the inference model (the
+        # controller calls generate_base and answer_nll), so chat requests are
+        # refused from here, the same as during Q&A generation.
+        if strategy is not DEFAULT_SCOPE:
+            run_state.set_phase("generating")
         scope_ids = await loop.run_in_executor(None, strategy.select, db, sweep.id)
         skip_reason = None
         if scope_ids is not None and not scope_ids:
@@ -213,11 +245,18 @@ async def run_sweep(
             for i, combo in enumerate(grid)
         ]
 
+        # Q&A generation is the long model-bound step before training. Run it in
+        # a thread so the event loop (both servers) stays responsive.
+        run_state.set_phase("generating")
         curriculum = CurriculumManager(db, generate_fn)
         if scope_ids is None:
-            dataset, all_rows, val_rows = curriculum.build(sweep.id)
+            dataset, all_rows, val_rows = await loop.run_in_executor(
+                None, curriculum.build, sweep.id
+            )
         else:
-            dataset, all_rows, val_rows = curriculum.build(sweep.id, train_ids=scope_ids)
+            dataset, all_rows, val_rows = await loop.run_in_executor(
+                None, lambda: curriculum.build(sweep.id, train_ids=scope_ids)
+            )
 
         scope = db.get_training_scope()
         pending_ids = [e.id for e in scope if e.status == "pending"]
@@ -282,6 +321,7 @@ async def run_sweep(
 
         try:
             if sweep_run.status == "pending":
+                run_state.set_phase("training")
                 db.update_sweep_run(sweep_run.id, status="running")
 
                 if inference_manager is not None and config.offload_during_training:
@@ -309,6 +349,10 @@ async def run_sweep(
                                 pass
                     continue
 
+                # From here the pipeline drives the inference model (the evaluator
+                # activates the trial adapter), so chat requests are refused.
+                run_state.set_phase("evaluating")
+
                 if inference_manager is not None and config.offload_during_training:
                     await loop.run_in_executor(None, inference_manager.load_base)
 
@@ -320,6 +364,7 @@ async def run_sweep(
 
             else:
                 # Resuming from 'evaluating': training already done, adapter on disk.
+                run_state.set_phase("evaluating")
                 adapter_path = sweep_run.adapter_path  # type: ignore[assignment]
 
             if not adapter_path or not Path(adapter_path).exists():
@@ -382,6 +427,7 @@ async def run_sweep(
     # ------------------------------------------------------------------
     # E. Finalize: pick winner, register in training_runs, activate
     # ------------------------------------------------------------------
+    run_state.set_phase("finalizing")
     final_runs = db.get_sweep_runs(sweep.id)
     completed = [r for r in final_runs if r.status == "complete"]
 

@@ -33,20 +33,46 @@ async def run_consolidation(
     Delegates to run_sweep() which handles both single-run and multi-trial
     sweeps through a unified code path.
 
+    Only one consolidation runs at a time. A call made while another is running
+    returns status="already_running" straight away instead of queueing, because
+    a second run would resume the first one's sweep and train the same trials.
+
     Training scope seam: with GROUNDCORTEX_CONTROLLER__ENABLED=false (default)
     the controller module is never imported and run_sweep uses the default
     scope (all pending + trained experiences). When enabled, the controller is
     passed in as the scope strategy and chooses the experience subset.
     """
-    logger.info("Consolidation triggered by: %s", trigger)
-    from groundcortex.sweep import run_sweep
-    if not config.controller.enabled:
-        return await run_sweep(trigger, db, config, inference_manager)
-    from groundcortex.controller import ControllerScope
-    return await run_sweep(
-        trigger, db, config, inference_manager,
-        scope_strategy=ControllerScope(config, inference_manager),
-    )
+    from groundcortex import run_state
+
+    if not run_state.try_begin(trigger):
+        current = run_state.snapshot() or {}
+        logger.info(
+            "Consolidation triggered by %s ignored: a run started by %s is in progress.",
+            trigger, current.get("trigger"),
+        )
+        return {
+            "status": "already_running",
+            "running_trigger": current.get("trigger"),
+            "started_at": current.get("started_at"),
+            "phase": current.get("phase"),
+        }
+
+    # Recorded as the run's outcome if the sweep raises or is cancelled.
+    outcome: dict = {"status": "failed"}
+    try:
+        logger.info("Consolidation triggered by: %s", trigger)
+        from groundcortex.sweep import run_sweep
+        if not config.controller.enabled:
+            outcome = await run_sweep(trigger, db, config, inference_manager)
+        else:
+            from groundcortex.controller import ControllerScope
+            outcome = await run_sweep(
+                trigger, db, config, inference_manager,
+                scope_strategy=ControllerScope(config, inference_manager),
+            )
+        return outcome
+    finally:
+        run_state.end(outcome)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -127,14 +153,28 @@ async def run_dry_run(
                 except Exception as exc:
                     logger.warning("Dry-run: failed to fetch %s: %s", url, exc)
 
-    has_sources = bool(config.source_paths or config.remote_source_urls)
+    loop = asyncio.get_running_loop()
+
+    # Open WebUI knowledge bases (HTTP calls, so off the event loop)
+    if config.openwebui_knowledge_ids:
+        from groundcortex.ingestion.openwebui_adapter import OpenWebUIAdapter
+        owui_files = await loop.run_in_executor(None, OpenWebUIAdapter(config).fetch)
+        for file in owui_files:
+            for chunk in _split_sections(file.content, config):
+                preview_experiences.append(Experience(
+                    source=file.source_id, raw_content=chunk, entities=[],
+                    content_hash="", status="pending", created_at=now,
+                ))
+
+    has_sources = bool(
+        config.source_paths or config.remote_source_urls or config.openwebui_knowledge_ids
+    )
     if not preview_experiences:
         reason = "no_sources" if not has_sources else "fetch_failed"
         return {"status": "skipped", "reason": reason, "total_chunks": 0}
 
     gen_fn = inference_manager.generate_base if inference_manager is not None else None
     generator = ExampleGenerator(gen_fn)
-    loop = asyncio.get_running_loop()
 
     def _generate_all() -> list[tuple[Experience, list[TrainingExample]]]:
         return [(exp, generator.generate(exp, run_id="dry-run")) for exp in preview_experiences]

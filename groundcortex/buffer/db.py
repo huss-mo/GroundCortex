@@ -277,6 +277,33 @@ class Database:
                 [run_id, *ids],
             )
 
+    def requeue_failed_sweep_experiences(self) -> int:
+        """Set experiences back to 'pending' if the sweep that first trained them failed.
+
+        A sweep marks its new experiences 'trained' before the trials run. When
+        every trial fails no adapter holds that knowledge, so without this the
+        next run would find nothing pending and skip. Returns the number requeued.
+
+        An experience keeps the run_id of the first sweep that marked it, even
+        after a later sweep trains it successfully as part of the full scope. So
+        an experience listed in any registered training run is left alone: an
+        adapter was trained on it. A sweep whose trials all fail registers none.
+        """
+        with self._conn() as con:
+            cur = con.execute(
+                """
+                UPDATE experiences SET status = 'pending', run_id = NULL
+                WHERE status = 'trained'
+                  AND run_id IN (SELECT id FROM sweeps WHERE status = 'failed')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM training_runs tr, json_each(tr.experience_ids) j
+                      WHERE tr.status IN ('complete', 'no-pass', 'deleted')
+                        AND j.value = experiences.id
+                  )
+                """
+            )
+            return cur.rowcount
+
     @staticmethod
     def _row_to_experience(row: sqlite3.Row) -> Experience:
         return Experience(
@@ -565,6 +592,14 @@ class Database:
             ).fetchone()
             return self._row_to_run(row) if row else None
 
+    def get_latest_run(self) -> TrainingRun | None:
+        """Return the most recently created training run of any status, or None."""
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT * FROM training_runs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            return self._row_to_run(row) if row else None
+
     def get_evaluating_run(self) -> TrainingRun | None:
         """Return the most recent run stuck in 'evaluating' status, or None."""
         with self._conn() as con:
@@ -772,6 +807,15 @@ class Database:
         with self._conn() as con:
             row = con.execute(
                 "SELECT * FROM sweeps WHERE status = 'running' ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            return self._row_to_sweep(row) if row else None
+
+    def get_latest_finished_sweep(self) -> Sweep | None:
+        """Return the most recent sweep that is no longer running, or None."""
+        with self._conn() as con:
+            row = con.execute(
+                "SELECT * FROM sweeps WHERE status != 'running' "
+                "ORDER BY COALESCE(completed_at, created_at) DESC, rowid DESC LIMIT 1"
             ).fetchone()
             return self._row_to_sweep(row) if row else None
 

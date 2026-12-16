@@ -201,3 +201,77 @@ class TestJudgeMode:
         monkeypatch.setenv("GROUNDCORTEX_JUDGE_MODE", "sometimes")
         with pytest.raises(ValidationError):
             _cfg(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# String-list settings read from a .env file and from OS env vars
+# ---------------------------------------------------------------------------
+
+class TestListSettingsFromEnv:
+    """These go through pydantic-settings' own parsing, unlike init kwargs, which
+    is where a bare value such as a single ID used to be rejected as invalid JSON."""
+
+    _OWUI = "GROUNDCORTEX_OPENWEBUI_URL=http://o\nGROUNDCORTEX_OPENWEBUI_API_KEY=k\n"
+
+    def _from_dotenv(self, tmp_path, body: str) -> GroundCortexConfig:
+        env = tmp_path / ".env"
+        env.write_text(body + "\n", encoding="utf-8")
+        return GroundCortexConfig(_env_file=env, root_dir=tmp_path)
+
+    def test_single_knowledge_id(self, tmp_path):
+        cfg = self._from_dotenv(
+            tmp_path,
+            self._OWUI + "GROUNDCORTEX_OPENWEBUI_KNOWLEDGE_IDS=8973acaf-fbd1-4338-92c2-90ecae32c451",
+        )
+        assert cfg.openwebui_knowledge_ids == ["8973acaf-fbd1-4338-92c2-90ecae32c451"]
+
+    def test_comma_separated_knowledge_ids(self, tmp_path):
+        cfg = self._from_dotenv(
+            tmp_path, self._OWUI + "GROUNDCORTEX_OPENWEBUI_KNOWLEDGE_IDS=kb1, kb2"
+        )
+        assert cfg.openwebui_knowledge_ids == ["kb1", "kb2"]
+
+    def test_json_array_knowledge_ids(self, tmp_path):
+        cfg = self._from_dotenv(
+            tmp_path, self._OWUI + 'GROUNDCORTEX_OPENWEBUI_KNOWLEDGE_IDS=["kb1","kb2"]'
+        )
+        assert cfg.openwebui_knowledge_ids == ["kb1", "kb2"]
+
+    def test_source_paths_comma_separated(self, tmp_path):
+        cfg = self._from_dotenv(tmp_path, "GROUNDCORTEX_SOURCE_PATHS=/a.md,/b.md")
+        assert [str(p) for p in cfg.source_paths] == ["/a.md", "/b.md"]
+
+    def test_source_paths_json_array(self, tmp_path):
+        cfg = self._from_dotenv(tmp_path, 'GROUNDCORTEX_SOURCE_PATHS=["/a.md","/b.md"]')
+        assert [str(p) for p in cfg.source_paths] == ["/a.md", "/b.md"]
+
+    def test_remote_urls_comma_separated(self, tmp_path):
+        cfg = self._from_dotenv(tmp_path, "GROUNDCORTEX_REMOTE_SOURCE_URLS=http://a/x,http://b/y")
+        assert cfg.remote_source_urls == ["http://a/x", "http://b/y"]
+
+    def test_exposed_tools_comma_separated(self, tmp_path):
+        cfg = self._from_dotenv(
+            tmp_path, "GROUNDCORTEX_MCP_EXPOSED_TOOLS=get_status,switch_adapter"
+        )
+        assert set(cfg.mcp_exposed_tools) == {"get_status", "switch_adapter"}
+
+    def test_empty_value_keeps_the_default(self, tmp_path):
+        cfg = self._from_dotenv(tmp_path, "GROUNDCORTEX_SOURCE_PATHS=")
+        assert cfg.source_paths == []
+
+    def test_os_env_comma_separated(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GROUNDCORTEX_REMOTE_SOURCE_URLS", "http://a/x,http://b/y")
+        cfg = GroundCortexConfig(_env_file=None, root_dir=tmp_path)
+        assert cfg.remote_source_urls == ["http://a/x", "http://b/y"]
+
+    def test_os_env_json_array(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("GROUNDCORTEX_SOURCE_PATHS", '["/a.md","/b.md"]')
+        cfg = GroundCortexConfig(_env_file=None, root_dir=tmp_path)
+        assert [str(p) for p in cfg.source_paths] == ["/a.md", "/b.md"]
+
+    def test_training_lists_still_take_scalar_and_json_array(self, tmp_path):
+        cfg = self._from_dotenv(
+            tmp_path, "GROUNDCORTEX_LEARNING_RATE=[1e-5,5e-6]\nGROUNDCORTEX_EPOCHS=10"
+        )
+        assert cfg.learning_rate == [1e-5, 5e-6]
+        assert cfg.epochs == [10]

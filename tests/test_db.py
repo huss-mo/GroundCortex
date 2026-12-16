@@ -645,3 +645,98 @@ class TestSweepRuns:
         db.cleanup_interrupted_runs()
         runs = db.get_sweep_runs(sweep.id)
         assert runs[0].status == "evaluating"
+
+
+# ---------------------------------------------------------------------------
+# requeue_failed_sweep_experiences
+# ---------------------------------------------------------------------------
+
+class TestRequeueFailedSweepExperiences:
+    @staticmethod
+    def _finished_sweep(db, status: str) -> Sweep:
+        sweep = _sweep(param_grid=[], total=1)
+        db.create_sweep(sweep)
+        db.update_sweep(sweep.id, status=status)
+        return sweep
+
+    @staticmethod
+    def _marked_by(db, sweep: Sweep, content: str) -> Experience:
+        """An experience the sweep marked 'trained' before its trials ran."""
+        exp = _exp(content=content)
+        db.add_experience(exp)
+        db.mark_trained([exp.id], sweep.id)
+        return exp
+
+    @staticmethod
+    def _register_run(db, experience_ids: list[str], status: str = "complete") -> None:
+        run = _run(status=status)
+        run.experience_ids = experience_ids
+        db.create_training_run(run)
+
+    @staticmethod
+    def _by_id(db) -> dict[str, Experience]:
+        return {e.id: e for e in db.get_training_scope()}
+
+    def test_requeues_experience_no_adapter_was_trained_on(self, db):
+        failed = self._finished_sweep(db, "failed")
+        exp = self._marked_by(db, failed, "lost")
+
+        assert db.requeue_failed_sweep_experiences() == 1
+
+        requeued = self._by_id(db)[exp.id]
+        assert requeued.status == "pending"
+        assert requeued.run_id is None
+
+    def test_leaves_experience_a_later_run_trained(self, db):
+        # run_id still names the failed sweep that first marked the experience,
+        # but a later sweep trained it as part of the full scope.
+        failed = self._finished_sweep(db, "failed")
+        exp = self._marked_by(db, failed, "recovered")
+        self._register_run(db, [exp.id])
+
+        assert db.requeue_failed_sweep_experiences() == 0
+
+        kept = self._by_id(db)[exp.id]
+        assert kept.status == "trained"
+        assert kept.run_id == failed.id
+
+    def test_only_requeues_the_uncovered_experience(self, db):
+        old_failure = self._finished_sweep(db, "failed")
+        recovered = self._marked_by(db, old_failure, "recovered")
+        success = self._finished_sweep(db, "complete")
+        trained = self._marked_by(db, success, "trained normally")
+        self._register_run(db, [recovered.id, trained.id])
+        new_failure = self._finished_sweep(db, "failed")
+        lost = self._marked_by(db, new_failure, "lost")
+
+        assert db.requeue_failed_sweep_experiences() == 1
+
+        by_id = self._by_id(db)
+        assert by_id[recovered.id].status == "trained"
+        assert by_id[trained.id].status == "trained"
+        assert by_id[lost.id].status == "pending"
+
+    def test_leaves_experience_of_a_successful_sweep(self, db):
+        success = self._finished_sweep(db, "complete")
+        self._marked_by(db, success, "fine")
+        assert db.requeue_failed_sweep_experiences() == 0
+        assert db.count_pending() == 0
+
+    @pytest.mark.parametrize("run_status", ["no-pass", "deleted"])
+    def test_no_pass_and_deleted_runs_count_as_trained(self, db, run_status):
+        failed = self._finished_sweep(db, "failed")
+        exp = self._marked_by(db, failed, "covered")
+        self._register_run(db, [exp.id], status=run_status)
+        assert db.requeue_failed_sweep_experiences() == 0
+
+    def test_failed_training_run_does_not_count_as_trained(self, db):
+        failed = self._finished_sweep(db, "failed")
+        exp = self._marked_by(db, failed, "still lost")
+        self._register_run(db, [exp.id], status="failed")
+        assert db.requeue_failed_sweep_experiences() == 1
+
+    def test_second_call_requeues_nothing(self, db):
+        failed = self._finished_sweep(db, "failed")
+        self._marked_by(db, failed, "lost")
+        assert db.requeue_failed_sweep_experiences() == 1
+        assert db.requeue_failed_sweep_experiences() == 0

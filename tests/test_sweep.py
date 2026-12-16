@@ -10,6 +10,8 @@ from groundcortex.buffer.db import Database
 from groundcortex.config import GroundCortexConfig
 from groundcortex.pipeline.models import Experience, Sweep, SweepRun
 
+_REG_COUNT = 19  # number of pairs in static/regularization.json
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -291,6 +293,46 @@ class TestMultiTrialSelection:
 # ---------------------------------------------------------------------------
 
 class TestFailedTrials:
+    def test_run_after_all_trials_failed_trains_again(self, db, tmp_path):
+        """A run in which every trial failed trained nothing, so the next run must
+        retry the same knowledge instead of reporting "skipped"."""
+        from groundcortex.sweep import run_sweep
+
+        cfg = _cfg(tmp_path)
+        _add_pending(db)
+
+        failing = MagicMock()
+        failing.return_value.train.side_effect = RuntimeError("OOM")
+        with _patch_ingest(0), patch("groundcortex.sweep.create_trainer", failing):
+            first = _run(run_sweep("mcp", db, cfg))
+        assert first["status"] == "failed"
+
+        (tmp_path / "retry").mkdir()
+        working = MagicMock()
+        working.return_value.train.return_value = str(tmp_path / "retry")
+        with _patch_ingest(0), patch("groundcortex.sweep.create_trainer", working):
+            second = _run(run_sweep("mcp", db, cfg))
+
+        assert second["status"] in ("complete", "no-pass")
+        working.return_value.train.assert_called_once()
+        # The retry trains on the full five examples per experience, not a cached subset.
+        dataset = working.return_value.train.call_args.args[0]
+        assert len(dataset) == 5 + _REG_COUNT
+        assert db.count_pending() == 0
+
+    def test_run_after_success_is_still_skipped(self, db, tmp_path):
+        from groundcortex.sweep import run_sweep
+
+        cfg = _cfg(tmp_path)
+        _add_pending(db)
+        (tmp_path / "ok").mkdir()
+        working = MagicMock()
+        working.return_value.train.return_value = str(tmp_path / "ok")
+        with _patch_ingest(0), patch("groundcortex.sweep.create_trainer", working):
+            _run(run_sweep("mcp", db, cfg))
+            second = _run(run_sweep("mcp", db, cfg))
+        assert second["status"] == "skipped"
+
     def test_failed_trial_skipped_sweep_continues(self, db, tmp_path):
         from groundcortex.sweep import run_sweep
 
